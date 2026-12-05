@@ -172,3 +172,32 @@ type denyAllScope struct{}
 func (denyAllScope) AllowPut(fwkplugin.DataKey) bool { return false }
 func (denyAllScope) AllowGet(fwkplugin.DataKey) bool { return false }
 func (denyAllScope) Declares(fwkplugin.DataKey) bool { return false }
+
+type allowAllScope struct{}
+
+func (allowAllScope) AllowPut(fwkplugin.DataKey) bool { return true }
+func (allowAllScope) AllowGet(fwkplugin.DataKey) bool { return true }
+func (allowAllScope) Declares(fwkplugin.DataKey) bool { return true }
+
+// TestRequestAttributes_RestoreDropsLaterWrites checks that a restore keeps the
+// snapshot entries, drops entries written after the snapshot, and keeps writes
+// through a copy made before the restore out of the request.
+func TestRequestAttributes_RestoreDropsLaterWrites(t *testing.T) {
+	r := &InferenceRequest{}
+	r.PutAttribute(testKey("lifetime"), "kept")
+	snapshot := r.SnapshotAttributes()
+	r.PutAttribute(testKey("attempt"), "dropped")
+	r.PutAttribute(testKey("lifetime"), "overwritten")
+	earlierCopy := r.WithAttributeScope(allowAllScope{})
+
+	r.RestoreAttributes(snapshot)
+	earlierCopy.PutAttribute(testKey("late"), "fenced")
+
+	v, ok := r.GetAttribute(testKey("lifetime"))
+	assert.True(t, ok)
+	assert.Equal(t, "kept", v)
+	_, ok = r.GetAttribute(testKey("attempt"))
+	assert.False(t, ok, "an entry written after the snapshot is dropped")
+	_, ok = r.GetAttribute(testKey("late"))
+	assert.False(t, ok, "a write through a copy made before the restore does not reach the request")
+}

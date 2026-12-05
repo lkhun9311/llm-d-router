@@ -231,8 +231,12 @@ type RequestContext struct {
 	// not running.
 	FlowControlAdmitted bool
 	// FlowControlQueueDuration is the wall-clock time the request spent in flow control admission
-	// (enqueue-and-wait). Meaningful only when FlowControlAdmitted is true.
+	// (enqueue-and-wait), summed over its dispatched passes.
+	// Meaningful only when FlowControlAdmitted is true.
 	FlowControlQueueDuration time.Duration
+	// FlowControlEnqueueTime is the logical enqueue time flow control stamped on the request's first pass.
+	// A later pass carries it, so the request keeps its TTL budget and queue position.
+	FlowControlEnqueueTime time.Time
 
 	// Lifecycle bookkeeping.
 	apiSurface                 reqcommon.APISurface

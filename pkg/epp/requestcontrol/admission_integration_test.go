@@ -70,6 +70,8 @@ type realFlowControlOpts struct {
 	flowMaxRequests uint64        // Zero means unbounded.
 	clock           clock.WithTicker
 	onProbe         func()
+	// detector replaces the fixed saturation level when set.
+	detector flowcontrol.SaturationDetector
 }
 
 func newRealFlowControlHarness(t *testing.T, opts realFlowControlOpts) *realFlowControlHarness {
@@ -105,13 +107,16 @@ func newRealFlowControlHarness(t *testing.T, opts realFlowControlOpts) *realFlow
 	if requestTTL == 0 {
 		requestTTL = time.Minute
 	}
-	detector := &mockSaturationDetector{
+	var detector flowcontrol.SaturationDetector = &mockSaturationDetector{
 		SaturationFunc: func(context.Context, []fwkdl.Endpoint) float64 {
 			if opts.onProbe != nil {
 				opts.onProbe()
 			}
 			return opts.saturation
 		},
+	}
+	if opts.detector != nil {
+		detector = opts.detector
 	}
 	candidates := &mocks.MockEndpointCandidates{Candidates: opts.candidates}
 	fc := fccontroller.NewFlowController(ctx, "test-pool", &fccontroller.Config{

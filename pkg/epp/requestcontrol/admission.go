@@ -194,6 +194,7 @@ func (fcac *FlowControlAdmissionController) Admit(
 		inferencePoolName:   fcac.poolName,
 		modelName:           reqCtx.IncomingModelName,
 		initialEffectiveTTL: initialEffectiveTTL,
+		enqueueTime:         &reqCtx.FlowControlEnqueueTime,
 	}
 
 	// Measure at the admission boundary: wall time around enqueue-and-wait covers queue residency plus
@@ -203,9 +204,9 @@ func (fcac *FlowControlAdmissionController) Admit(
 	// TTL, a cancellation is the client's disconnect time).
 	start := time.Now()
 	outcome, err := fcac.flowController.EnqueueAndWait(ctx, fcReq)
-	if outcome == types.QueueOutcomeDispatched {
-		reqCtx.FlowControlQueueDuration = time.Since(start)
-		reqCtx.FlowControlAdmitted = true
+	reqCtx.FlowControlAdmitted = outcome == types.QueueOutcomeDispatched
+	if reqCtx.FlowControlAdmitted {
+		reqCtx.FlowControlQueueDuration += time.Since(start)
 	}
 	logger.V(logutil.DEBUG).Info("Flow control outcome",
 		"requestID", reqCtx.SchedulingRequest.RequestID, "outcome", outcome, "error", err)
@@ -234,9 +235,27 @@ type flowControlRequest struct {
 	inferencePoolName   string
 	modelName           string
 	initialEffectiveTTL time.Duration
+	// enqueueTime points at the request context's carried enqueue time, which outlives this adapter.
+	enqueueTime *time.Time
 }
 
-var _ flowcontrol.FlowControlRequest = &flowControlRequest{}
+var (
+	_ flowcontrol.FlowControlRequest = &flowControlRequest{}
+	_ flowcontrol.EnqueueTimeCarrier = &flowControlRequest{}
+)
+
+func (r *flowControlRequest) CarriedEnqueueTime() (time.Time, bool) {
+	if r.enqueueTime == nil || r.enqueueTime.IsZero() {
+		return time.Time{}, false
+	}
+	return *r.enqueueTime, true
+}
+
+func (r *flowControlRequest) CarryEnqueueTime(enqueueTime time.Time) {
+	if r.enqueueTime != nil {
+		*r.enqueueTime = enqueueTime
+	}
+}
 
 func (r *flowControlRequest) ID() string {
 	if r.inferenceRequest == nil {

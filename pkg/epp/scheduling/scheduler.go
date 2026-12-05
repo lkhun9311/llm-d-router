@@ -163,14 +163,14 @@ func (s *Scheduler) Schedule(ctx context.Context, request *fwksched.InferenceReq
 		// encode profile, therefore keeps a saturated profile at 503.
 		allSaturated := true
 		for _, profileErr := range profileRunErrors {
-			allSaturated = allSaturated && isSaturatedError(profileErr)
+			allSaturated = allSaturated && errcommon.IsSaturated(profileErr)
 		}
 		errs := make([]error, 0, len(profileRunErrors)+1)
 		errs = append(errs, err)
 		// Sorted so error composition, and therefore errors.As selection when
 		// profiles fail with different typed codes, is deterministic.
 		for _, name := range slices.Sorted(maps.Keys(profileRunErrors)) {
-			if allSaturated || !isSaturatedError(profileRunErrors[name]) {
+			if allSaturated || !errcommon.IsSaturated(profileRunErrors[name]) {
 				errs = append(errs, profileRunErrors[name])
 			}
 		}
@@ -192,15 +192,6 @@ func fillDefaultPrefillProfile(result *fwksched.SchedulingResult) {
 		return
 	}
 	result.PrefillProfileName = fwksched.DefaultPrefillProfile
-}
-
-// isSaturatedError reports whether err is the rejection a profile run returns
-// when a saturation detector filter removes the last candidate endpoints.
-func isSaturatedError(err error) bool {
-	var e errcommon.Error
-	return errors.As(err, &e) &&
-		e.Code == errcommon.ResourceExhausted &&
-		e.Headers[errcommon.RequestDroppedReasonHeaderKey] == string(errcommon.RequestDroppedReasonSaturated)
 }
 
 func runSchedulerProfile(ctx context.Context, name string, profile fwksched.SchedulerProfile,

@@ -35,7 +35,17 @@ import (
 	tokenproducer "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/dataproducer/tokenizer"
 )
 
-var _ fwkrh.DataProducer = &PredictedLatency{}
+var (
+	_ fwkrh.DataProducer     = &PredictedLatency{}
+	_ fwkrh.AttemptAbandoned = &PredictedLatency{}
+)
+
+// AttemptAbandoned drops the SLO context an abandoned scheduling attempt prepared.
+// Produce reuses an existing context, so predictions and per-endpoint values of the
+// abandoned attempt would otherwise reach the next one.
+func (pl *PredictedLatency) AttemptAbandoned(_ context.Context, request *fwksched.InferenceRequest) {
+	pl.deletePredictedLatencyContextForRequest(request)
+}
 
 // Produce prepares the SLO context for the request, including
 // parsing SLO headers, gathering prefix cache scores, and generating predictions.

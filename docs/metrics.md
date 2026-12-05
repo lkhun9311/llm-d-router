@@ -1131,6 +1131,7 @@ These metrics are owned by the EPP Flow Control layer.
 | `llm_d_epp_flow_control_global_capacity_utilization_requests` | Gauge | `inference_pool` | Global request capacity use. |
 | `llm_d_epp_flow_control_global_capacity_utilization_bytes` | Gauge | `inference_pool` | Global byte capacity use. |
 | `llm_d_epp_flow_control_requests_total` | Counter | `outcome`, `priority`, `inference_pool` | Requests by terminal outcome. |
+| `llm_d_epp_flow_control_requeued_total` | Counter | `reason`, `priority`, `inference_pool` | Dispatched requests sent back to flow control after scheduling rejected them. |
 | `llm_d_epp_flow_control_revocations_issued_total` | Counter | `priority`, `inference_pool` | In-flight revocations issued. |
 | `llm_d_epp_flow_control_revocations_total` | Counter | `outcome`, `inference_pool` | In-flight revocations by terminal outcome. |
 | `llm_d_epp_flow_control_reclaim_target` | Gauge | `inference_pool` | Last computed reclamation deficit. |
@@ -1275,8 +1276,9 @@ These metrics are owned by the EPP Flow Control layer.
         candidate pool had no endpoints; surfaces as HTTP 503 rather than 429), `EvictedContextCancelled`,
         `EvictedOther`
     *   `priority`, `inference_pool`
-*   **Description:** Total requests processed by the Flow Control layer, incremented once per request
-    after its terminal outcome is determined.
+*   **Description:** Total requests processed by the Flow Control layer, incremented once per pass
+    after its terminal outcome is determined. A request that `llm_d_epp_flow_control_requeued_total`
+    counts passes through flow control again and is counted once per pass.
 *   **Usage:** Direct signal for rejection and eviction rates without log parsing. Unlike
     `llm_d_epp_flow_control_request_queue_duration_seconds_count`, this counter also captures controller-level
     early rejections where no queue item is created (e.g. rejection during controller shutdown).
@@ -1293,6 +1295,20 @@ These metrics are owned by the EPP Flow Control layer.
         endpoint appearing - investigate scaling latency, or raise the budget above pod startup.
     *   `outcome="Dispatched"` is the healthy baseline; compare against total request rate for the
         acceptance ratio.
+
+#### `llm_d_epp_flow_control_requeued_total`
+
+*   **Type:** Counter
+*   **Labels:**
+    *   `reason`: `rejected-saturated`, when flow control dispatched the request and every candidate
+        endpoint was at the limit of a saturation detector filter with `failOpen: false`
+    *   `priority`, `inference_pool`
+*   **Description:** Dispatched requests sent back to flow control for another admission and scheduling
+    attempt. The request keeps its first enqueue time, so its TTL budget and queue position continue. A
+    request is sent back at most once; a second rejection returns 429 with `rejected-saturated`.
+*   **Usage:** A rising rate means flow control releases requests that the saturation filter then
+    rejects. The gap between `llm_d_epp_flow_control_requests_total{outcome="Dispatched"}` and this
+    counter is the number of distinct requests flow control dispatched.
 
 ### EPP ext_proc streams
 

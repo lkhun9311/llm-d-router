@@ -150,6 +150,7 @@ func RegisterWithOptions(opts RegisterOptions, customCollectors ...prometheus.Co
 		metrics.Registry.MustRegister(llmdFlowControlGlobalCapacityUtilizationBytes)
 		metrics.Registry.MustRegister(llmdFlowControlRequestEnqueueDuration)
 		metrics.Registry.MustRegister(llmdFlowControlRequestsTotal)
+		metrics.Registry.MustRegister(llmdFlowControlRequeuedTotal)
 		metrics.Registry.MustRegister(llmdFlowControlRevocationsIssuedTotal)
 		metrics.Registry.MustRegister(llmdFlowControlRevocationsTotal)
 		metrics.Registry.MustRegister(llmdFlowControlReclaimTarget)
@@ -227,6 +228,7 @@ func Reset() {
 	llmdFlowControlRequestEnqueueDuration.Reset()
 	llmdFlowControlDispatchCycleDuration.Reset()
 	llmdFlowControlRequestsTotal.Reset()
+	llmdFlowControlRequeuedTotal.Reset()
 	llmdFlowControlRevocationsIssuedTotal.Reset()
 	llmdFlowControlRevocationsTotal.Reset()
 	llmdFlowControlReclaimTarget.Reset()
@@ -749,6 +751,11 @@ func RecordFlowControlGlobalCapacityUtilizationBytes(inferencePool string, ratio
 // IncFlowControlRequestsTotal increments the total request counter for a given outcome.
 func IncFlowControlRequestsTotal(outcome, priority, inferencePool string) {
 	llmdFlowControlRequestsTotal.WithLabelValues(outcome, priority, inferencePool).Inc()
+}
+
+// IncFlowControlRequeued counts a dispatched request sent back to flow control after scheduling rejected it for reason.
+func IncFlowControlRequeued(reason, priority, inferencePool string) {
+	llmdFlowControlRequeuedTotal.WithLabelValues(reason, priority, inferencePool).Inc()
 }
 
 // Terminal revocation outcomes for the flow control revocations counter. Every issued revocation

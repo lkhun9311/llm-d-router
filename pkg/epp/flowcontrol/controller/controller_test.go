@@ -1747,3 +1747,81 @@ func TestEnqueueAndWait_ReleasesRequestBodyOnControllerShutdownRace(t *testing.T
 	require.Equal(t, types.QueueOutcomeRejectedOther, outcome)
 	require.Zero(t, refs.Load(), "controller shutdown must release the item's request body reservation")
 }
+
+// carryingRequest is a request that carries its enqueue time across passes.
+type carryingRequest struct {
+	*fwkfcmocks.MockFlowControlRequest
+	carried time.Time
+}
+
+func (r *carryingRequest) CarriedEnqueueTime() (time.Time, bool) {
+	return r.carried, !r.carried.IsZero()
+}
+func (r *carryingRequest) CarryEnqueueTime(enqueueTime time.Time) { r.carried = enqueueTime }
+
+// TestFlowController_EnqueueAndWait_CarriesEnqueueTime checks that the first
+// pass records its enqueue time on the request and that a later pass uses it.
+func TestFlowController_EnqueueAndWait_CarriesEnqueueTime(t *testing.T) {
+	t.Parallel()
+
+	testCases := []struct {
+		name    string
+		carried time.Duration // Before the clock's now; zero means a first pass.
+	}{
+		{name: "first_pass"},
+		{name: "later_pass", carried: 30 * time.Second},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var enqueueTime time.Time
+			processor := &mockProcessor{
+				SubmitFunc: func(item *internal.FlowItem) error {
+					enqueueTime = item.EnqueueTime()
+					go item.FinalizeWithError(nil)
+					return nil
+				},
+			}
+			h := newUnitHarness(t.Context(), t, &Config{DefaultRequestTTL: time.Minute}, nil, processor)
+			now := h.clock.Now()
+			req := &carryingRequest{MockFlowControlRequest: newTestRequest(flowcontrol.FlowKey{ID: "carried", Priority: 0})}
+			want := now
+			if tc.carried > 0 {
+				want = now.Add(-tc.carried)
+				req.carried = want
+			}
+
+			outcome, err := h.fc.EnqueueAndWait(t.Context(), req)
+
+			require.NoError(t, err)
+			assert.Equal(t, types.QueueOutcomeDispatched, outcome)
+			assert.True(t, enqueueTime.Equal(want), "item enqueue time %v, want %v", enqueueTime, want)
+			assert.True(t, req.carried.Equal(want), "carried enqueue time %v, want %v", req.carried, want)
+		})
+	}
+}
+
+// TestFlowController_EnqueueAndWait_CarriedEnqueueTimeSpendsTTL checks that a
+// later pass starts with the TTL budget its earlier passes left.
+func TestFlowController_EnqueueAndWait_CarriedEnqueueTimeSpendsTTL(t *testing.T) {
+	t.Parallel()
+	submitted := false
+	processor := &mockProcessor{
+		SubmitFunc: func(item *internal.FlowItem) error {
+			submitted = true
+			go item.FinalizeWithError(nil)
+			return nil
+		},
+	}
+	h := newUnitHarness(t.Context(), t, &Config{DefaultRequestTTL: time.Minute}, nil, processor)
+	req := &carryingRequest{
+		MockFlowControlRequest: newTestRequest(flowcontrol.FlowKey{ID: "spent", Priority: 0}),
+		carried:                h.clock.Now().Add(-2 * time.Minute),
+	}
+
+	outcome, err := h.fc.EnqueueAndWait(t.Context(), req)
+
+	require.ErrorIs(t, err, types.ErrTTLExpired)
+	assert.NotEqual(t, types.QueueOutcomeDispatched, outcome)
+	assert.False(t, submitted, "a request whose budget is spent is not queued again")
+}

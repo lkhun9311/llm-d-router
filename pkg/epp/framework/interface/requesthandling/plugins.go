@@ -156,6 +156,22 @@ type RequestAbandoned interface {
 	RequestAbandoned(ctx context.Context, request *fwksched.InferenceRequest)
 }
 
+// AttemptAbandoned is an optional interface for plugins that keep per-request
+// state outside the request's attribute store from Produce, Admit, or a
+// scheduling plugin until PreRequest.
+// The Director calls it when flow control dispatched the request, every
+// candidate endpoint was at its saturation limit, and the request goes back to
+// flow control for another admission and scheduling attempt.
+// The Director restores the attribute store itself.
+// The plugin releases the state of the abandoned attempt and keeps state
+// written by RequestHeader, since the request continues.
+type AttemptAbandoned interface {
+	// AttemptAbandoned releases the state written for the given request by the
+	// abandoned attempt.
+	// It must be safe to call when no state exists.
+	AttemptAbandoned(ctx context.Context, request *fwksched.InferenceRequest)
+}
+
 // Admitter is called by the director after the data producer and before scheduling.
 // When a request has to go through multiple Admitter,
 // the request is admitted only if all plugins say that the request should be admitted.

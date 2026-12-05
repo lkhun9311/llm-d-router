@@ -218,6 +218,10 @@ func (d *Director) getInferenceObjective(ctx context.Context, reqCtx *handlers.R
 	return infObjective
 }
 
+// maxSchedulingRequeues bounds how many times a request goes back to flow control after flow control
+// dispatched it and every candidate endpoint was at its saturation limit.
+const maxSchedulingRequeues = 1
+
 // HandleRequest orchestrates the request lifecycle.
 // It always returns the requestContext even in the error case, as the request context is used in error handling.
 func (d *Director) HandleRequest(ctx context.Context, reqCtx *handlers.RequestContext, inferenceRequestBody *fwkrequest.InferenceRequestBody) (_ *handlers.RequestContext, err error) {
@@ -387,86 +391,106 @@ func (d *Director) HandleRequest(ctx context.Context, reqCtx *handlers.RequestCo
 	logger = logger.WithValues("priority", priority)
 	ctx = log.IntoContext(ctx, logger)
 
-	admitting = true
-	// Admit may block until flow control admits the request.
-	if err := d.admissionController.Admit(ctx, reqCtx, priority); err != nil {
-		return reqCtx, err
-	}
-	// IsRecording guards keep the tracing-disabled path allocation-free.
-	if reqCtx.FlowControlAdmitted && span.IsRecording() {
-		// Fractional milliseconds: queue waits are often below 1ms.
-		span.SetAttributes(semconv.LLMDEPPAdmissionQueueDurationMs(float64(reqCtx.FlowControlQueueDuration) / float64(time.Millisecond)))
-	}
-	reservationPending := false
+	// Each attempt after the first starts from the attributes the request had before admission, so
+	// attempt-scoped values, including late writes by a timed-out producer, do not reach the next attempt.
+	attributesBeforeAdmission := reqCtx.SchedulingRequest.SnapshotAttributes()
 	reservationReleaser, hasReservationReleaser := d.admissionController.(dispatchReservationReleaser)
-	if hasReservationReleaser {
-		reservationPending = true
-		defer func() {
+	// One deferred release covers every attempt.
+	// A release deferred per attempt could drop the reservation a later attempt took under the same request ID.
+	reservationPending := false
+	defer func() {
+		if reservationPending {
+			reservationReleaser.ReleaseDispatchReservation(reqCtx.SchedulingRequest.RequestID)
+		}
+	}()
+	var result *fwksched.SchedulingResult
+	for attempt := 0; ; attempt++ {
+		admitting = true
+		// Admit may block until flow control admits the request.
+		if err := d.admissionController.Admit(ctx, reqCtx, priority); err != nil {
+			return reqCtx, err
+		}
+		// IsRecording guards keep the tracing-disabled path allocation-free.
+		if reqCtx.FlowControlAdmitted && span.IsRecording() {
+			// Fractional milliseconds: queue waits are often below 1ms.
+			span.SetAttributes(semconv.LLMDEPPAdmissionQueueDurationMs(float64(reqCtx.FlowControlQueueDuration) / float64(time.Millisecond)))
+		}
+		reservationPending = hasReservationReleaser
+
+		endpointCandidates := d.endpointCandidates.Locate(ctx, reqCtx.Request.Metadata)
+		if len(endpointCandidates) == 0 {
+			return reqCtx, errcommon.Error{
+				Code:    errcommon.ServiceUnavailable,
+				Msg:     "failed to find endpoint candidates for serving the request",
+				Headers: map[string]string{errcommon.RequestDroppedReasonHeaderKey: string(errcommon.RequestDroppedReasonNoEndpoints)},
+			}
+		}
+
+		snapshotOfCandidatePods := d.toSchedulerEndpoints(endpointCandidates)
+		// A producer whose RequestHandling run fails leaves its keys missing for the
+		// Scheduling phase too, so producers requiring them are skipped there.
+		missingKeys := map[string]struct{}{}
+		if err := d.runDataProducers(ctx, fwkrh.RequestHandlingDataProducerExtensionPoint, d.requestControlPlugins.requestHandlingDataProducers,
+			reqCtx.SchedulingRequest, snapshotOfCandidatePods, missingKeys); err != nil {
+			// Don't fail the request if DataProducer plugins fail.
+			logger.Error(err, "failed to prepare request handling data")
+		}
+		snapshotOfCandidatePods = d.runScreeners(ctx, reqCtx.SchedulingRequest, snapshotOfCandidatePods)
+		if len(snapshotOfCandidatePods) == 0 {
+			return reqCtx, errcommon.Error{
+				Code:    errcommon.ServiceUnavailable,
+				Msg:     "screeners eliminated all endpoint candidates",
+				Headers: map[string]string{errcommon.RequestDroppedReasonHeaderKey: string(errcommon.RequestDroppedReasonNoEndpoints)},
+			}
+		}
+		// Prepare per request data by running DataProducer plugins.
+		if err := d.runDataProducers(ctx, fwkrh.DataProducerExtensionPoint, d.requestControlPlugins.dataProducerPlugins,
+			reqCtx.SchedulingRequest, snapshotOfCandidatePods, missingKeys); err != nil {
+			// Don't fail the request if DataProducer plugins fail.
+			logger.Error(err, "failed to prepare per request data")
+		}
+
+		// A producer timeout can detach the scheduling headers and body. Keep
+		// forwarding pointed at the copies that PreRequest and repackage update.
+		reqCtx.Request.Headers = reqCtx.SchedulingRequest.Headers
+		inferenceRequestBody = reqCtx.SchedulingRequest.Body
+
+		// Run admit request plugins
+		if denier, denyReason := d.runAdmissionPlugins(ctx, reqCtx.SchedulingRequest, snapshotOfCandidatePods); denyReason != nil {
+			// Preserve a typed errcommon.Error from the denying Admitter so the
+			// status code it chose (e.g. ResourceExhausted for a shed) and its
+			// headers (the x-llm-d-request-dropped-reason) reach Envoy intact.
+			// An untyped denial keeps collapsing to Internal, as before, so the
+			// span names the Admitter to tell it apart from an internal error.
+			var e errcommon.Error
+			if errors.As(denyReason, &e) {
+				return reqCtx, e
+			}
+			untypedDenier = denier.Type
+			return reqCtx, errcommon.Error{Code: errcommon.Internal, Msg: fmt.Errorf("request cannot be admitted: %w", denyReason).Error()}
+		}
+		admitting = false
+		if span.IsRecording() {
+			span.SetAttributes(semconv.LLMDEPPAdmissionDecision("admitted"))
+		}
+
+		result, err = d.scheduler.Schedule(ctx, reqCtx.SchedulingRequest, snapshotOfCandidatePods)
+		if err == nil {
+			break
+		}
+		if attempt < maxSchedulingRequeues && reqCtx.FlowControlAdmitted && errcommon.IsSaturated(err) {
+			// Release before the next admission: the reservation is keyed by request ID, so a request that
+			// kept it would count itself as a pending dispatch while it waits and take no new one when
+			// flow control dispatches it again.
 			if reservationPending {
 				reservationReleaser.ReleaseDispatchReservation(reqCtx.SchedulingRequest.RequestID)
+				reservationPending = false
 			}
-		}()
-	}
-
-	endpointCandidates := d.endpointCandidates.Locate(ctx, reqCtx.Request.Metadata)
-	if len(endpointCandidates) == 0 {
-		return reqCtx, errcommon.Error{
-			Code:    errcommon.ServiceUnavailable,
-			Msg:     "failed to find endpoint candidates for serving the request",
-			Headers: map[string]string{errcommon.RequestDroppedReasonHeaderKey: string(errcommon.RequestDroppedReasonNoEndpoints)},
+			d.abandonAttempt(ctx, reqCtx.SchedulingRequest, attributesBeforeAdmission)
+			metrics.IncFlowControlRequeued(string(errcommon.RequestDroppedReasonSaturated), strconv.Itoa(priority), d.poolName)
+			logger.V(logutil.DEBUG).Info("Re-queueing request: every candidate endpoint is at its saturation limit", "attempt", attempt+1)
+			continue
 		}
-	}
-
-	snapshotOfCandidatePods := d.toSchedulerEndpoints(endpointCandidates)
-	// A producer whose RequestHandling run fails leaves its keys missing for the
-	// Scheduling phase too, so producers requiring them are skipped there.
-	missingKeys := map[string]struct{}{}
-	if err := d.runDataProducers(ctx, fwkrh.RequestHandlingDataProducerExtensionPoint, d.requestControlPlugins.requestHandlingDataProducers,
-		reqCtx.SchedulingRequest, snapshotOfCandidatePods, missingKeys); err != nil {
-		// Don't fail the request if DataProducer plugins fail.
-		logger.Error(err, "failed to prepare request handling data")
-	}
-	snapshotOfCandidatePods = d.runScreeners(ctx, reqCtx.SchedulingRequest, snapshotOfCandidatePods)
-	if len(snapshotOfCandidatePods) == 0 {
-		return reqCtx, errcommon.Error{
-			Code:    errcommon.ServiceUnavailable,
-			Msg:     "screeners eliminated all endpoint candidates",
-			Headers: map[string]string{errcommon.RequestDroppedReasonHeaderKey: string(errcommon.RequestDroppedReasonNoEndpoints)},
-		}
-	}
-	// Prepare per request data by running DataProducer plugins.
-	if err := d.runDataProducers(ctx, fwkrh.DataProducerExtensionPoint, d.requestControlPlugins.dataProducerPlugins,
-		reqCtx.SchedulingRequest, snapshotOfCandidatePods, missingKeys); err != nil {
-		// Don't fail the request if DataProducer plugins fail.
-		logger.Error(err, "failed to prepare per request data")
-	}
-
-	// A producer timeout can detach the scheduling headers and body. Keep
-	// forwarding pointed at the copies that PreRequest and repackage update.
-	reqCtx.Request.Headers = reqCtx.SchedulingRequest.Headers
-	inferenceRequestBody = reqCtx.SchedulingRequest.Body
-
-	// Run admit request plugins
-	if denier, denyReason := d.runAdmissionPlugins(ctx, reqCtx.SchedulingRequest, snapshotOfCandidatePods); denyReason != nil {
-		// Preserve a typed errcommon.Error from the denying Admitter so the
-		// status code it chose (e.g. ResourceExhausted for a shed) and its
-		// headers (the x-llm-d-request-dropped-reason) reach Envoy intact.
-		// An untyped denial keeps collapsing to Internal, as before, so the
-		// span names the Admitter to tell it apart from an internal error.
-		var e errcommon.Error
-		if errors.As(denyReason, &e) {
-			return reqCtx, e
-		}
-		untypedDenier = denier.Type
-		return reqCtx, errcommon.Error{Code: errcommon.Internal, Msg: fmt.Errorf("request cannot be admitted: %w", denyReason).Error()}
-	}
-	admitting = false
-	if span.IsRecording() {
-		span.SetAttributes(semconv.LLMDEPPAdmissionDecision("admitted"))
-	}
-
-	result, err := d.scheduler.Schedule(ctx, reqCtx.SchedulingRequest, snapshotOfCandidatePods)
-	if err != nil {
 		// Preserve typed errcommon.Error from the scheduler so its status code
 		// (e.g. PreconditionFailed) reaches Envoy intact, even if the error
 		// has been wrapped (fmt.Errorf("...: %w", err)) on its way up. Other
@@ -1374,6 +1398,17 @@ func (d *Director) runResponseHeaderPlugins(ctx context.Context, request *fwksch
 		if debugEnabled {
 			loggerDebug.Info("Completed running ResponseReceived plugin successfully", "plugin", name)
 		}
+	}
+}
+
+// abandonAttempt prepares a request for another admission and scheduling attempt after flow control
+// dispatched it and every candidate endpoint was at its saturation limit.
+// It restores the attributes the request had before admission and lets plugins release state they keep
+// outside the store for the abandoned attempt.
+func (d *Director) abandonAttempt(ctx context.Context, request *fwksched.InferenceRequest, attributes fwksched.AttributeSnapshot) {
+	request.RestoreAttributes(attributes)
+	for _, p := range d.requestControlPlugins.attemptAbandonedPlugins {
+		p.AttemptAbandoned(ctx, request)
 	}
 }
 

@@ -808,3 +808,27 @@ func TestPreRequestWithoutPick(t *testing.T) {
 		t.Fatalf("conversation lost its spill cluster: went to %s", got)
 	}
 }
+
+// TestAttemptAbandonedDropsSpill checks that a spill recorded by an abandoned
+// scheduling attempt does not wait for the PreRequest of a later attempt.
+func TestAttemptAbandonedDropsSpill(t *testing.T) {
+	guard := newGuard()
+	f := newFilter(t, baseConfig(), guard)
+	endpoints := []scheduling.Endpoint{shared("a", "1"), shared("b", "1")}
+	s := sessionOnA(t, f, endpoints)
+	guard.full = map[string]bool{"a": true}
+	r := withSession(s)
+	r.RequestID = "abandoned-attempt"
+	if got := names(f.Filter(t.Context(), r, endpoints)); !reflect.DeepEqual(got, []string{"b"}) {
+		t.Fatalf("spill candidates %v, want [b]", got)
+	}
+	if !hasPending(f, "abandoned-attempt") {
+		t.Fatal("the spill should wait for PreRequest")
+	}
+
+	f.AttemptAbandoned(t.Context(), r)
+
+	if hasPending(f, "abandoned-attempt") {
+		t.Fatal("the abandoned attempt's spill is still pending")
+	}
+}

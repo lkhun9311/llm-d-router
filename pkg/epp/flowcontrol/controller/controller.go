@@ -287,6 +287,15 @@ func (fc *FlowController) EnqueueAndWait(
 	// Capture the logical enqueue time before acquiring the flow. The band's TTL is only available
 	// from the acquired connection, but time spent acquiring it still counts against the queue budget.
 	enqueueTime := fc.clock.Now()
+	// The queue duration metric measures this pass alone, so a later pass does not count an earlier one again.
+	queueStart := enqueueTime
+	if carrier, ok := req.(flowcontrol.EnqueueTimeCarrier); ok {
+		if carried, ok := carrier.CarriedEnqueueTime(); ok && carried.Before(enqueueTime) {
+			enqueueTime = carried
+		} else {
+			carrier.CarryEnqueueTime(enqueueTime)
+		}
+	}
 
 	// 2. Acquire a lease for the Flow.
 	// We hold this lease for the entire duration of the request (Distribution + Queueing).
@@ -325,7 +334,7 @@ func (fc *FlowController) EnqueueAndWait(
 		// Attempt to distribute the request once, passing the active connection.
 		// effectiveReq carries the fallback flow key when the requested band was not provisioned, so the
 		// item is enqueued under the band that was actually leased.
-		item, err := fc.tryDistribution(reqCtx, effectiveReq, enqueueTime, saturationTTL, conn)
+		item, err := fc.tryDistribution(reqCtx, effectiveReq, enqueueTime, queueStart, saturationTTL, conn)
 		if err != nil {
 			// Distribution failed terminally (e.g., context cancelled during blocking submit).
 			// The item has already been finalized by tryDistribution, and err is its finalized error.
@@ -426,11 +435,13 @@ func (fc *FlowController) tryDistribution(
 	reqCtx context.Context,
 	req flowcontrol.FlowControlRequest,
 	enqueueTime time.Time,
+	queueStart time.Time,
 	saturationTTL time.Duration,
 	conn contracts.ActiveFlowConnection,
 ) (*internal.FlowItem, error) {
 	// We must create a fresh FlowItem on each attempt as finalization is per-lifecycle.
 	item := internal.NewItem(reqCtx, req, saturationTTL, enqueueTime, fc.clock, fc.logger)
+	item.MeasureQueueDurationFrom(queueStart)
 	handedOff := false
 	defer func() {
 		if !handedOff {

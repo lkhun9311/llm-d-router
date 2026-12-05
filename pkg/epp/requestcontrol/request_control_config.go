@@ -51,6 +51,7 @@ type Config struct {
 	preRequestPlugins            []fwkrh.PreRequest
 	responseReceivedPlugins      []fwkrh.ResponseHeaderProcessor
 	responseStreamingPlugins     []fwkrh.ResponseBodyProcessor
+	attemptAbandonedPlugins      []fwkrh.AttemptAbandoned
 
 	// propagatePriority gates whether the director injects the resolved priority
 	// into the outbound request body. Off by default so the body is untouched.
@@ -221,6 +222,9 @@ func (c *Config) AddPlugins(pluginObjects ...plugin.Plugin) {
 		}
 		if admissionPlugin, ok := plugin.(fwkrh.Admitter); ok {
 			c.admissionPlugins = append(c.admissionPlugins, admissionPlugin)
+		}
+		if attemptAbandoned, ok := plugin.(fwkrh.AttemptAbandoned); ok {
+			c.attemptAbandonedPlugins = append(c.attemptAbandonedPlugins, attemptAbandoned)
 		}
 	}
 }

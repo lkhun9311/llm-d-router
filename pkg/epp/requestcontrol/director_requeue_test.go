@@ -1,0 +1,371 @@
+/*
+Copyright 2026 The llm-d Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package requestcontrol
+
+import (
+	"context"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+	"k8s.io/apimachinery/pkg/types"
+	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
+
+	errcommon "github.com/llm-d/llm-d-router/pkg/common/error"
+	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
+	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/contracts/mocks"
+	fctypes "github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/types"
+	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/interface/flowcontrol"
+	fwkplugin "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/plugin"
+	fwkrh "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/requesthandling"
+	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/parsers/openai"
+	"github.com/llm-d/llm-d-router/pkg/epp/handlers"
+	"github.com/llm-d/llm-d-router/pkg/epp/metrics"
+)
+
+const (
+	requeueEventEnqueue = "enqueue"
+	requeueEventRelease = "release"
+)
+
+// requeueFlowController dispatches every request and records the order of
+// enqueues and reservation releases.
+// It stamps a later enqueue time on each pass unless the request carries one,
+// as the FlowController does.
+type requeueFlowController struct {
+	mu           sync.Mutex
+	events       []string
+	enqueueTimes []time.Time
+	firstStamp   time.Time
+	delay        time.Duration
+}
+
+func (f *requeueFlowController) EnqueueAndWait(_ context.Context, req flowcontrol.FlowControlRequest) (fctypes.QueueOutcome, error) {
+	if f.delay > 0 {
+		time.Sleep(f.delay)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.events = append(f.events, requeueEventEnqueue)
+	enqueueTime := f.firstStamp.Add(time.Duration(len(f.enqueueTimes)) * time.Minute)
+	if carrier, ok := req.(flowcontrol.EnqueueTimeCarrier); ok {
+		if carried, ok := carrier.CarriedEnqueueTime(); ok {
+			enqueueTime = carried
+		} else {
+			carrier.CarryEnqueueTime(enqueueTime)
+		}
+	}
+	f.enqueueTimes = append(f.enqueueTimes, enqueueTime)
+	return fctypes.QueueOutcomeDispatched, nil
+}
+
+func (f *requeueFlowController) ReleaseDispatchReservation(string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.events = append(f.events, requeueEventRelease)
+}
+
+// scriptedScheduler returns errs[i] on call i and result once errs runs out.
+type scriptedScheduler struct {
+	errs       []error
+	result     *fwksched.SchedulingResult
+	calls      int
+	onSchedule func(call int, request *fwksched.InferenceRequest)
+}
+
+func (s *scriptedScheduler) Schedule(_ context.Context, request *fwksched.InferenceRequest, _ []fwksched.Endpoint) (*fwksched.SchedulingResult, error) {
+	call := s.calls
+	s.calls++
+	if s.onSchedule != nil {
+		s.onSchedule(call, request)
+	}
+	if call < len(s.errs) {
+		return nil, s.errs[call]
+	}
+	return s.result, nil
+}
+
+// errSaturated is the rejection a scheduling profile returns when a
+// saturation detector filter drains every candidate endpoint.
+var errSaturated = errcommon.Error{
+	Code:    errcommon.ResourceExhausted,
+	Msg:     "no candidate endpoint can accept the request within its capacity limit",
+	Headers: map[string]string{errcommon.RequestDroppedReasonHeaderKey: string(errcommon.RequestDroppedReasonSaturated)},
+}
+
+var errNoEndpoints = errcommon.Error{
+	Code:    errcommon.ServiceUnavailable,
+	Msg:     "no endpoints available for the given request",
+	Headers: map[string]string{errcommon.RequestDroppedReasonHeaderKey: string(errcommon.RequestDroppedReasonNoEndpoints)},
+}
+
+func requeueSchedulingResult() *fwksched.SchedulingResult {
+	endpoint := fwksched.NewEndpoint(&fwkdl.EndpointMetadata{
+		Address: "192.168.1.100",
+		Port:    "8000",
+		ID:      types.NamespacedName{Name: "pod1", Namespace: "default"},
+	}, nil, fwkdl.NewAttributes())
+	return &fwksched.SchedulingResult{
+		PrimaryProfileName: "default",
+		ProfileResults: map[string]*fwksched.ProfileRunResult{
+			"default": {TargetEndpoints: []fwksched.Endpoint{endpoint}},
+		},
+	}
+}
+
+// newRequeueDirector returns a director that admits through flow control and
+// schedules with the given scheduler.
+func newRequeueDirector(t *testing.T, scheduler *scriptedScheduler) (*Director, context.Context, *requeueFlowController) {
+	t.Helper()
+	dir, ctx := newSinglePodDirector(t, nil)
+	flowController := &requeueFlowController{firstStamp: time.Date(2026, time.January, 1, 0, 0, 0, 0, time.UTC)}
+	dir.admissionController = NewFlowControlAdmissionController(flowController, "test-pool",
+		&mocks.MockEndpointCandidates{Candidates: []fwkdl.Endpoint{makeMockEndpoint("pod1", "192.168.1.100")}})
+	dir.scheduler = scheduler
+	return dir, ctx, flowController
+}
+
+func handleRequeueRequest(ctx context.Context, t *testing.T, dir *Director, id string) (*handlers.RequestContext, error) {
+	t.Helper()
+	body := []byte(`{"model":"m","prompt":"p"}`)
+	reqCtx := &handlers.RequestContext{
+		Request: &handlers.Request{
+			ID: id,
+			Headers: map[string]string{
+				reqcommon.RequestIDHeaderKey: id,
+				":path":                      "/v1/completions",
+			},
+			RawBody: body,
+		},
+		Parser: openai.NewOpenAIParser(),
+	}
+	parsed, err := reqCtx.Parser.ParseRequest(ctx, body, reqCtx.Request.Headers)
+	require.NoError(t, err)
+	_, err = dir.HandleRequest(ctx, reqCtx, parsed.Body)
+	return reqCtx, err
+}
+
+// requeuedCount reads the requeue counter of the test pool.
+func requeuedCount(t *testing.T) float64 {
+	t.Helper()
+	metrics.Register()
+	families, err := ctrlmetrics.Registry.Gather()
+	require.NoError(t, err)
+	for _, family := range families {
+		if family.GetName() != "llm_d_epp_flow_control_requeued_total" {
+			continue
+		}
+		for _, m := range family.GetMetric() {
+			labels := map[string]string{}
+			for _, l := range m.GetLabel() {
+				labels[l.GetName()] = l.GetValue()
+			}
+			if labels["inference_pool"] == "test-pool" && labels["priority"] == "0" &&
+				labels["reason"] == string(errcommon.RequestDroppedReasonSaturated) {
+				return m.GetCounter().GetValue()
+			}
+		}
+	}
+	return 0
+}
+
+// TestHandleRequestRequeuesSaturationRejection covers a request that flow
+// control dispatched and that every candidate endpoint rejected at its
+// saturation limit.
+// The request goes back to flow control once and is scheduled on the second attempt.
+func TestHandleRequestRequeuesSaturationRejection(t *testing.T) {
+	scheduler := &scriptedScheduler{errs: []error{errSaturated}, result: requeueSchedulingResult()}
+	dir, ctx, flowController := newRequeueDirector(t, scheduler)
+	preRequests := 0
+	dir.requestControlPlugins.preRequestPlugins = append(dir.requestControlPlugins.preRequestPlugins,
+		&mockPreRequestPlugin{name: "count", modifyFn: func(*fwksched.InferenceRequest) { preRequests++ }})
+	before := requeuedCount(t)
+
+	reqCtx, err := handleRequeueRequest(ctx, t, dir, "requeued")
+
+	require.NoError(t, err)
+	require.Equal(t, 2, scheduler.calls)
+	require.Equal(t, []string{requeueEventEnqueue, requeueEventRelease, requeueEventEnqueue, requeueEventRelease}, flowController.events,
+		"the first dispatch reservation is released before the request is enqueued again")
+	require.Equal(t, 1, preRequests)
+	require.True(t, reqCtx.FlowControlAdmitted)
+	require.Equal(t, before+1, requeuedCount(t))
+}
+
+// TestHandleRequestRequeueCarriesEnqueueTime checks that the second pass
+// through flow control carries the enqueue time of the first.
+func TestHandleRequestRequeueCarriesEnqueueTime(t *testing.T) {
+	scheduler := &scriptedScheduler{errs: []error{errSaturated}, result: requeueSchedulingResult()}
+	dir, ctx, flowController := newRequeueDirector(t, scheduler)
+
+	_, err := handleRequeueRequest(ctx, t, dir, "carried")
+
+	require.NoError(t, err)
+	require.Len(t, flowController.enqueueTimes, 2)
+	require.True(t, flowController.enqueueTimes[1].Equal(flowController.firstStamp),
+		"second pass enqueue time %v, want the first pass %v", flowController.enqueueTimes[1], flowController.firstStamp)
+}
+
+// TestHandleRequestRequeueSumsQueueDuration checks that the queue duration
+// reported to the client covers both passes through flow control.
+func TestHandleRequestRequeueSumsQueueDuration(t *testing.T) {
+	scheduler := &scriptedScheduler{errs: []error{errSaturated}, result: requeueSchedulingResult()}
+	dir, ctx, flowController := newRequeueDirector(t, scheduler)
+	flowController.delay = 20 * time.Millisecond
+
+	reqCtx, err := handleRequeueRequest(ctx, t, dir, "summed")
+
+	require.NoError(t, err)
+	require.GreaterOrEqual(t, reqCtx.FlowControlQueueDuration, 2*flowController.delay)
+}
+
+// TestHandleRequestRequeueBound checks that a request rejected again after
+// going back to flow control fails with the saturation rejection.
+func TestHandleRequestRequeueBound(t *testing.T) {
+	scheduler := &scriptedScheduler{errs: []error{errSaturated, errSaturated, errSaturated}, result: requeueSchedulingResult()}
+	dir, ctx, flowController := newRequeueDirector(t, scheduler)
+	before := requeuedCount(t)
+
+	_, err := handleRequeueRequest(ctx, t, dir, "bounded")
+
+	require.True(t, errcommon.IsSaturated(err), "error is not the saturation rejection: %v", err)
+	require.Equal(t, 2, scheduler.calls)
+	require.Equal(t, []string{requeueEventEnqueue, requeueEventRelease, requeueEventEnqueue, requeueEventRelease}, flowController.events)
+	require.Equal(t, before+1, requeuedCount(t))
+}
+
+// TestHandleRequestNoRequeueForOtherRejections checks that a scheduling
+// failure other than the saturation rejection, and an Admitter denial with the
+// saturated reason, fail the request without another pass.
+func TestHandleRequestNoRequeueForOtherRejections(t *testing.T) {
+	testCases := []struct {
+		name          string
+		scheduleErrs  []error
+		admitterErr   error
+		wantCode      string
+		wantSchedules int
+	}{
+		{name: "no_endpoints", scheduleErrs: []error{errNoEndpoints}, wantCode: errcommon.ServiceUnavailable, wantSchedules: 1},
+		{name: "admitter_saturated", admitterErr: errSaturated, wantCode: errcommon.ResourceExhausted, wantSchedules: 0},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			scheduler := &scriptedScheduler{errs: tc.scheduleErrs, result: requeueSchedulingResult()}
+			dir, ctx, flowController := newRequeueDirector(t, scheduler)
+			dir.requestControlPlugins.admissionPlugins = []fwkrh.Admitter{newMockAdmissionPlugin("admit", tc.admitterErr)}
+
+			_, err := handleRequeueRequest(ctx, t, dir, "not-requeued-"+tc.name)
+
+			require.Equal(t, tc.wantCode, errcommon.CanonicalCode(err))
+			require.Equal(t, tc.wantSchedules, scheduler.calls)
+			require.Equal(t, []string{requeueEventEnqueue, requeueEventRelease}, flowController.events)
+		})
+	}
+}
+
+// TestHandleRequestNoRequeueWithoutFlowControl checks that a request admitted
+// without flow control fails on the saturation rejection without another admission.
+func TestHandleRequestNoRequeueWithoutFlowControl(t *testing.T) {
+	scheduler := &scriptedScheduler{errs: []error{errSaturated}, result: requeueSchedulingResult()}
+	dir, ctx := newSinglePodDirector(t, nil)
+	admission := &mockAdmissionController{}
+	dir.admissionController = admission
+	dir.scheduler = scheduler
+
+	_, err := handleRequeueRequest(ctx, t, dir, "legacy")
+
+	require.True(t, errcommon.IsSaturated(err), "error is not the saturation rejection: %v", err)
+	require.Len(t, admission.admitPriorities, 1)
+	require.Equal(t, 1, scheduler.calls)
+}
+
+var (
+	requeueLifetimeKey = fwkplugin.NewDataKey("requeue-lifetime", "requeue-header")
+	requeueAttemptKey  = fwkplugin.NewDataKey("requeue-attempt", "requeue-producer")
+)
+
+// attemptStateProducer writes an attribute on its first Produce call only and
+// keeps per-request state outside the store, as the predicted latency producer does.
+type attemptStateProducer struct {
+	produced  int
+	attempts  int
+	abandoned int
+	held      map[string]struct{}
+}
+
+func (p *attemptStateProducer) TypedName() fwkplugin.TypedName {
+	return fwkplugin.TypedName{Type: "attempt-state-producer", Name: "requeue-producer"}
+}
+
+func (p *attemptStateProducer) Produces() map[fwkplugin.DataKey]any {
+	return map[fwkplugin.DataKey]any{requeueAttemptKey: ""}
+}
+
+func (p *attemptStateProducer) Produce(_ context.Context, request *fwksched.InferenceRequest, _ []fwksched.Endpoint) error {
+	p.produced++
+	if p.produced == 1 {
+		request.PutAttribute(requeueAttemptKey, "first-attempt")
+	}
+	p.held[request.RequestID] = struct{}{}
+	return nil
+}
+
+func (p *attemptStateProducer) AttemptAbandoned(_ context.Context, request *fwksched.InferenceRequest) {
+	p.attempts++
+	delete(p.held, request.RequestID)
+}
+
+func (p *attemptStateProducer) RequestAbandoned(_ context.Context, request *fwksched.InferenceRequest) {
+	p.abandoned++
+	delete(p.held, request.RequestID)
+}
+
+// TestHandleRequestRequeueStartsFromAttributesBeforeAdmission checks that the
+// second attempt keeps the attributes RequestHeader wrote and drops the ones
+// the first attempt wrote, and that plugins release attempt state outside the
+// store without abandoning the request.
+func TestHandleRequestRequeueStartsFromAttributesBeforeAdmission(t *testing.T) {
+	type seen struct{ lifetime, attempt bool }
+	var observed []seen
+	scheduler := &scriptedScheduler{
+		errs:   []error{errSaturated},
+		result: requeueSchedulingResult(),
+		onSchedule: func(_ int, request *fwksched.InferenceRequest) {
+			_, lifetime := request.GetAttribute(requeueLifetimeKey)
+			_, attempt := request.GetAttribute(requeueAttemptKey)
+			observed = append(observed, seen{lifetime: lifetime, attempt: attempt})
+		},
+	}
+	dir, ctx, _ := newRequeueDirector(t, scheduler)
+	header := &mockRequestHeaderPlugin{name: "requeue-header", attributeKey: requeueLifetimeKey, attributeValue: "request-lifetime"}
+	producer := &attemptStateProducer{held: map[string]struct{}{}}
+	cfg := NewConfig().WithAdmissionPlugins(newMockAdmissionPlugin("admit", nil))
+	cfg.AddPlugins(header, producer)
+	dir.requestControlPlugins = *cfg
+
+	_, err := handleRequeueRequest(ctx, t, dir, "isolated")
+
+	require.NoError(t, err)
+	require.Equal(t, []seen{{lifetime: true, attempt: true}, {lifetime: true, attempt: false}}, observed)
+	require.Equal(t, 2, producer.produced)
+	require.Equal(t, 1, producer.attempts, "the abandoned attempt releases its state once")
+	require.Zero(t, producer.abandoned, "a request that continues is not abandoned")
+	require.Contains(t, producer.held, "isolated", "the second attempt's state stays for PreRequest")
+}

@@ -63,6 +63,9 @@ type FlowItem struct {
 	logger             logr.Logger
 	// clock measures the queue duration at finalization.
 	clock clock.PassiveClock
+	// queueStart is where the queue duration starts.
+	// It follows enqueueTime unless a request carries the enqueue time of an earlier pass.
+	queueStart time.Time
 	// span is the request's trace span, kept for the queue duration exemplar because finalization can run on a
 	// goroutine that has no request context.
 	span trace.Span
@@ -107,6 +110,7 @@ func NewItem(
 	}
 	return &FlowItem{
 		enqueueTime:        enqueueTime,
+		queueStart:         enqueueTime,
 		effectiveTTL:       effectiveTTL,
 		originalRequest:    req,
 		releaseRequestBody: fwkrequest.RetainRequestBody(ctx),
@@ -124,6 +128,10 @@ func (fi *FlowItem) ReleaseRequestBody() {
 		fi.releaseRequestBody()
 	}
 }
+
+// MeasureQueueDurationFrom sets where the queue duration metric starts.
+// It must be called before the item is handed to the processor.
+func (fi *FlowItem) MeasureQueueDurationFrom(queueStart time.Time) { fi.queueStart = queueStart }
 
 // EnqueueTime returns the time the item was logically accepted by the FlowController.
 func (fi *FlowItem) EnqueueTime() time.Time { return fi.enqueueTime }
@@ -198,7 +206,7 @@ func (fi *FlowItem) finalizeInternal(err error) {
 	// Atomically store the pointer. This is the critical memory barrier that publishes the state safely.
 	fi.finalState.Store(finalState)
 
-	duration := fi.clock.Since(fi.enqueueTime)
+	duration := fi.clock.Since(fi.queueStart)
 	flowKey := fi.originalRequest.FlowKey()
 	metrics.RecordFlowControlRequestQueueDuration(
 		trace.ContextWithSpan(context.Background(), fi.span),

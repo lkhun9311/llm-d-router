@@ -171,6 +171,42 @@ func (r *InferenceRequest) AttributeKeys() []fwkplugin.DataKey {
 	return keys
 }
 
+// AttributeSnapshot holds the entries of a request's attribute store at the
+// time SnapshotAttributes was called.
+type AttributeSnapshot struct {
+	entries map[fwkplugin.DataKey]any
+}
+
+// SnapshotAttributes copies the entries of the request's attribute store.
+// The copy is shallow: a value stored by pointer is shared with the store.
+func (r *InferenceRequest) SnapshotAttributes() AttributeSnapshot {
+	snapshot := AttributeSnapshot{entries: map[fwkplugin.DataKey]any{}}
+	if r.attributes == nil {
+		return snapshot
+	}
+	// PutAttribute is the only writer, so every key is a DataKey.
+	r.attributes.Range(func(k, v any) bool {
+		snapshot.entries[k.(fwkplugin.DataKey)] = v
+		return true
+	})
+	return snapshot
+}
+
+// RestoreAttributes replaces the request's attribute store with a new store
+// that holds the snapshot's entries.
+// Copies of the request made earlier, such as the scoped copies a timed-out
+// DataProducer still holds, keep the replaced store.
+// Their later writes do not reach the request.
+// The caller must own the request: no goroutine may read or write the store
+// field of the request during the call.
+func (r *InferenceRequest) RestoreAttributes(snapshot AttributeSnapshot) {
+	store := &sync.Map{}
+	for k, v := range snapshot.entries {
+		store.Store(k, v)
+	}
+	r.attributes = store
+}
+
 // ReadRequestAttribute returns the value stored at key, type-asserted to T.
 // It returns the zero value of T and false if the key is missing or the value
 // is not of type T.

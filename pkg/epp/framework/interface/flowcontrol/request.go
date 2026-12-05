@@ -75,6 +75,18 @@ type FlowControlRequest interface {
 	TargetModelName() string
 }
 
+// EnqueueTimeCarrier is an optional extension of FlowControlRequest for a request that can pass through
+// `FlowController.EnqueueAndWait()` more than once.
+// On the first pass the controller records the logical enqueue time it stamped with CarryEnqueueTime.
+// On a later pass CarriedEnqueueTime returns that time, and the controller uses it as the logical enqueue time.
+// The request's TTL budget and its position under the ordering policies then continue from the first pass.
+type EnqueueTimeCarrier interface {
+	// CarriedEnqueueTime returns the logical enqueue time of an earlier pass, or false on the first pass.
+	CarriedEnqueueTime() (time.Time, bool)
+	// CarryEnqueueTime records the logical enqueue time the controller stamped on the first pass.
+	CarryEnqueueTime(enqueueTime time.Time)
+}
+
 // QueueItemHandle is an opaque handle to an item that has been successfully added to a SafeQueue. It acts as a key,
 // allowing the `controller.FlowController` to perform targeted operations (like removal) on a specific item without
 // needing to know the queue's internal structure.

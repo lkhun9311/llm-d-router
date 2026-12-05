@@ -288,3 +288,46 @@ func TestFlowItem_Finalize_RecordsQueueDurationFromClock(t *testing.T) {
 	assert.InDelta(t, simulatedLag.Seconds(), hist.GetSampleSum(), 1e-6,
 		"queue duration should be computed from the injected FakeClock rather than wall-clock time.Since")
 }
+
+// TestFlowItem_Finalize_RecordsQueueDurationFromQueueStart checks that an item
+// carrying the enqueue time of an earlier pass measures its queue duration from
+// the start of its own pass.
+func TestFlowItem_Finalize_RecordsQueueDurationFromQueueStart(t *testing.T) {
+	t.Parallel()
+	metrics.Register()
+
+	const (
+		flowID       = "queue-start-duration-flow"
+		earlierPass  = 30 * time.Second
+		simulatedLag = 250 * time.Millisecond
+	)
+	baseTime := time.Date(2026, time.January, 1, 0, 0, 0, 0, time.UTC)
+	fakeClock := testclock.NewFakeClock(baseTime)
+
+	req := mocks.NewMockFlowControlRequest(100, "req-queue-start", flowcontrol.FlowKey{ID: flowID, Priority: 0})
+	item := NewItem(context.Background(), req, time.Minute, fakeClock.Now().Add(-earlierPass), fakeClock, logr.Discard())
+	item.MeasureQueueDurationFrom(fakeClock.Now())
+
+	fakeClock.Step(simulatedLag)
+	item.FinalizeWithError(nil)
+
+	families, err := ctrlmetrics.Registry.Gather()
+	require.NoError(t, err)
+	var hist *dto.Histogram
+	for _, mf := range families {
+		if mf.GetName() != "llm_d_epp_flow_control_request_queue_duration_seconds" {
+			continue
+		}
+		for _, m := range mf.GetMetric() {
+			for _, lp := range m.GetLabel() {
+				if lp.GetName() == "fairness_id" && lp.GetValue() == flowID {
+					hist = m.GetHistogram()
+				}
+			}
+		}
+	}
+	require.NotNil(t, hist, "expected queue duration histogram series for flow %q", flowID)
+	assert.Equal(t, uint64(1), hist.GetSampleCount())
+	assert.InDelta(t, simulatedLag.Seconds(), hist.GetSampleSum(), 1e-6,
+		"the earlier pass is not counted again")
+}

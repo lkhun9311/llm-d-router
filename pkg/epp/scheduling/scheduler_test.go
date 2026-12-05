@@ -385,11 +385,11 @@ func TestScheduleFilterDrainClassification(t *testing.T) {
 			if tt.wantSaturated {
 				assert.Equal(t, errcommon.ResourceExhausted, typedErr.Code)
 				assert.Equal(t, string(errcommon.RequestDroppedReasonSaturated), typedErr.Headers[errcommon.RequestDroppedReasonHeaderKey])
-				assert.True(t, isSaturatedError(err))
+				assert.True(t, errcommon.IsSaturated(err))
 			} else {
 				assert.Equal(t, errcommon.ServiceUnavailable, typedErr.Code)
 				assert.Equal(t, string(errcommon.RequestDroppedReasonNoEndpoints), typedErr.Headers[errcommon.RequestDroppedReasonHeaderKey])
-				assert.False(t, isSaturatedError(err))
+				assert.False(t, errcommon.IsSaturated(err))
 			}
 		})
 	}
@@ -410,7 +410,7 @@ func TestScheduleEmptyCandidatesNotSaturated(t *testing.T) {
 	var typedErr errcommon.Error
 	require.True(t, errors.As(err, &typedErr), "error is not an errcommon.Error: %v", err)
 	assert.Equal(t, errcommon.ServiceUnavailable, typedErr.Code)
-	assert.False(t, isSaturatedError(err))
+	assert.False(t, errcommon.IsSaturated(err))
 }
 
 // runAllProfilesHandler runs every profile once and fails when any profile failed.
@@ -459,14 +459,14 @@ func TestScheduleMixedProfileFailuresNotSaturated(t *testing.T) {
 	var typedErr errcommon.Error
 	require.True(t, errors.As(err, &typedErr), "error is not an errcommon.Error: %v", err)
 	assert.Equal(t, errcommon.ServiceUnavailable, typedErr.Code)
-	assert.False(t, isSaturatedError(err))
+	assert.False(t, errcommon.IsSaturated(err))
 
 	allSaturated := NewSchedulerWithConfig(NewSchedulerConfig(runAllProfilesHandler{},
 		map[string]fwksched.SchedulerProfile{"a-encode": newProfile(saturated), "b-prefill": newProfile(saturated)}))
 	_, err = allSaturated.Schedule(t.Context(), &fwksched.InferenceRequest{RequestID: uuid.NewString()}, input)
 	require.True(t, errors.As(err, &typedErr), "error is not an errcommon.Error: %v", err)
 	assert.Equal(t, errcommon.ResourceExhausted, typedErr.Code)
-	assert.True(t, isSaturatedError(err))
+	assert.True(t, errcommon.IsSaturated(err))
 }
 
 // failingProfile is a scheduler profile that always fails with err.
@@ -535,7 +535,7 @@ func TestScheduleSaturationNeedsCodeAndReason(t *testing.T) {
 
 			_, err := scheduler.Schedule(t.Context(), &fwksched.InferenceRequest{RequestID: uuid.NewString()}, nil)
 			require.Error(t, err)
-			assert.Equal(t, tt.wantSaturated, isSaturatedError(err))
+			assert.Equal(t, tt.wantSaturated, errcommon.IsSaturated(err))
 			assert.Equal(t, tt.wantSaturated, errors.Is(err, profileAErr), "the saturated profile error is joined only when every profile is saturated")
 		})
 	}

@@ -80,9 +80,10 @@ var sessionSources = []sessionaffinity.SessionIDSource{
 const agentIdentityAttribute = "agent-identity"
 
 var (
-	_ scheduling.Filter     = &Filter{}
-	_ plugin.ConsumerPlugin = &Filter{}
-	_ fwkrh.PreRequest      = &Filter{}
+	_ scheduling.Filter      = &Filter{}
+	_ plugin.ConsumerPlugin  = &Filter{}
+	_ fwkrh.PreRequest       = &Filter{}
+	_ fwkrh.AttemptAbandoned = &Filter{}
 )
 
 // Config is the filter's JSON parameters.
@@ -446,6 +447,15 @@ func (f *Filter) roomOf(ctx context.Context, request *scheduling.InferenceReques
 		room[endpoint.GetMetadata().ID.String()] = true
 	}
 	return func(name string) bool { return room[name] }
+}
+
+// AttemptAbandoned drops the spill an abandoned scheduling attempt recorded.
+// A later attempt that does not spill would otherwise let PreRequest record its pick as a spill.
+func (f *Filter) AttemptAbandoned(_ context.Context, request *scheduling.InferenceRequest) {
+	if f.pending == nil || request == nil || request.RequestID == "" {
+		return
+	}
+	f.pending.DeleteKey(request.RequestID, spillStateKey)
 }
 
 // PreRequest records the cluster the scorers picked for a spill, so the conversation stays there.

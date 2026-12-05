@@ -537,6 +537,15 @@ var (
 		[]string{"outcome", "priority", "inference_pool"},
 	)
 
+	llmdFlowControlRequeuedTotal = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Subsystem: LLMDRouterEndpointPickerSubsystem,
+			Name:      "flow_control_requeued_total",
+			Help:      metricsutil.HelpMsgWithStability("Total number of dispatched requests sent back to the Flow Control layer after scheduling rejected them.", compbasemetrics.ALPHA),
+		},
+		[]string{"reason", "priority", "inference_pool"},
+	)
+
 	llmdFlowControlRevocationsIssuedTotal = prometheus.NewCounterVec(
 		prometheus.CounterOpts{
 			Subsystem: LLMDRouterEndpointPickerSubsystem,

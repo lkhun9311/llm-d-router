@@ -381,3 +381,21 @@ func TestProduce_SkipsPredictorWhenNoEndpointIsScraped(t *testing.T) {
 	require.NoError(t, err)
 	assert.Empty(t, plCtx.predictionsForScheduling)
 }
+
+// TestAttemptAbandoned_NextAttemptStartsFresh checks that an attempt after an
+// abandoned one does not carry the abandoned attempt's per-endpoint values.
+func TestAttemptAbandoned_NextAttemptStartsFresh(t *testing.T) {
+	cfg := DefaultConfig
+	cfg.PredictInProduce = false
+	pl := NewPredictedLatency(LatencyDataProviderPluginType, cfg, nil)
+	request := createTestInferenceRequest("abandoned-attempt", 0, 0)
+
+	require.NoError(t, pl.Produce(context.Background(), request, []fwksched.Endpoint{createTestEndpoint("pod-a", 0.1, 0, 0)}))
+	pl.AttemptAbandoned(context.Background(), request)
+	require.NoError(t, pl.Produce(context.Background(), request, []fwksched.Endpoint{createTestEndpoint("pod-b", 0.1, 0, 0)}))
+
+	plCtx, err := pl.getPredictedLatencyContextForRequest(request)
+	require.NoError(t, err)
+	assert.NotContains(t, plCtx.prefixCacheScoresForEndpoints, "pod-a", "the abandoned attempt's endpoint is dropped")
+	assert.Contains(t, plCtx.prefixCacheScoresForEndpoints, "pod-b")
+}

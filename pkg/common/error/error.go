@@ -20,6 +20,7 @@ package error
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strconv"
@@ -101,6 +102,15 @@ func CanonicalCode(err error) string {
 		return e.Code
 	}
 	return Unknown
+}
+
+// IsSaturated reports whether err carries an Error with code ResourceExhausted
+// and the rejected-saturated drop reason.
+func IsSaturated(err error) bool {
+	var e Error
+	return errors.As(err, &e) &&
+		e.Code == ResourceExhausted &&
+		e.Headers[RequestDroppedReasonHeaderKey] == string(RequestDroppedReasonSaturated)
 }
 
 // ModelServerStatusCode returns the error code for a model server response
