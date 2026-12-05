@@ -1307,8 +1307,8 @@ These metrics are owned by the EPP Flow Control layer.
     attempt. The request keeps its first enqueue time, so its TTL budget and queue position continue. A
     request is sent back at most once; a second rejection returns 429 with `rejected-saturated`.
 *   **Usage:** A rising rate means flow control releases requests that the saturation filter then
-    rejects. The gap between `llm_d_epp_flow_control_requests_total{outcome="Dispatched"}` and this
-    counter is the number of distinct requests flow control dispatched.
+    rejects. Each re-queue follows a pass that `llm_d_epp_flow_control_requests_total` counted as
+    `Dispatched`, so that outcome includes passes whose request went back to flow control.
 
 ### EPP ext_proc streams
 
