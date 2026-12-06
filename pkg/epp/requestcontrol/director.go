@@ -1408,15 +1408,19 @@ func (d *Director) runResponseHeaderPlugins(ctx context.Context, request *fwksch
 func (d *Director) abandonAttempt(ctx context.Context, request *fwksched.InferenceRequest, attributes fwksched.AttributeSnapshot) {
 	request.RestoreAttributes(attributes)
 	c := &d.requestControlPlugins
-	seen := map[fwkplugin.Plugin]struct{}{}
+	// Keyed by name: a plugin value need not be comparable.
+	seen := map[string]struct{}{}
 	abandon := func(p fwkplugin.Plugin) {
-		if _, done := seen[p]; done {
+		a, ok := p.(fwkrh.AttemptAbandoned)
+		if !ok {
 			return
 		}
-		seen[p] = struct{}{}
-		if a, ok := p.(fwkrh.AttemptAbandoned); ok {
-			a.AttemptAbandoned(ctx, request)
+		name := p.TypedName().String()
+		if _, done := seen[name]; done {
+			return
 		}
+		seen[name] = struct{}{}
+		a.AttemptAbandoned(ctx, request)
 	}
 	// A plugin is registered at every extension point it implements, so the lists overlap.
 	// Scheduling plugins that keep state for PreRequest are reached through the PreRequest list.

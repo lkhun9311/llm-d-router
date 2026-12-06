@@ -580,3 +580,84 @@ func TestFlowControlRequestWithoutCarriedTime(t *testing.T) {
 	_, ok := r.CarriedEnqueueTime()
 	require.False(t, ok)
 }
+
+// abandonCounter implements every request-control extension point the director
+// runs before scheduling, and counts AttemptAbandoned calls.
+type abandonCounter struct{ abandoned int }
+
+func (c *abandonCounter) TypedName() fwkplugin.TypedName {
+	return fwkplugin.TypedName{Type: "abandon-counter", Name: "abandon-counter"}
+}
+func (c *abandonCounter) Produces() map[fwkplugin.DataKey]any { return map[fwkplugin.DataKey]any{} }
+func (c *abandonCounter) Produce(context.Context, *fwksched.InferenceRequest, []fwksched.Endpoint) error {
+	return nil
+}
+func (c *abandonCounter) Screen(_ context.Context, _ *fwksched.InferenceRequest, endpoints []fwksched.Endpoint) []fwksched.Endpoint {
+	return endpoints
+}
+func (c *abandonCounter) Admit(context.Context, *fwksched.InferenceRequest, []fwksched.Endpoint) error {
+	return nil
+}
+func (c *abandonCounter) PreRequest(context.Context, *fwksched.InferenceRequest, *fwksched.SchedulingResult) error {
+	return nil
+}
+func (c *abandonCounter) AttemptAbandoned(context.Context, *fwksched.InferenceRequest) { c.abandoned++ }
+
+// sliceAdmitter is an Admitter whose value is not comparable.
+type sliceAdmitter struct {
+	// A slice field makes the value not comparable.
+	_         []string
+	abandoned *int
+}
+
+func (a sliceAdmitter) TypedName() fwkplugin.TypedName {
+	return fwkplugin.TypedName{Type: "slice-admitter", Name: "slice-admitter"}
+}
+func (a sliceAdmitter) Admit(context.Context, *fwksched.InferenceRequest, []fwksched.Endpoint) error {
+	return nil
+}
+func (a sliceAdmitter) AttemptAbandoned(context.Context, *fwksched.InferenceRequest) { *a.abandoned++ }
+
+// TestHandleRequestRequeueResetsPluginsInEveryList checks that the director
+// calls AttemptAbandoned once for a plugin registered at any extension point
+// that runs before scheduling, once when it is registered at all of them, and
+// that a plugin value that is not comparable does not stop the reset.
+func TestHandleRequestRequeueResetsPluginsInEveryList(t *testing.T) {
+	testCases := []struct {
+		name   string
+		config func(*abandonCounter, sliceAdmitter) *Config
+		// sliceAdmitter is whether the case registers the sliceAdmitter.
+		sliceAdmitter bool
+	}{
+		{name: "request_handling_producer", config: func(c *abandonCounter, a sliceAdmitter) *Config {
+			return NewConfig().WithRequestHandlingDataProducers(c)
+		}},
+		{name: "scheduling_producer", config: func(c *abandonCounter, a sliceAdmitter) *Config { return NewConfig().WithDataProducerPlugins(c) }},
+		{name: "screener", config: func(c *abandonCounter, a sliceAdmitter) *Config { return NewConfig().WithScreeners(c) }},
+		{name: "admitter", sliceAdmitter: true, config: func(c *abandonCounter, a sliceAdmitter) *Config {
+			return NewConfig().WithAdmissionPlugins(a, c)
+		}},
+		{name: "pre_request", config: func(c *abandonCounter, a sliceAdmitter) *Config { return NewConfig().WithPreRequestPlugins(c) }},
+		{name: "every_list", sliceAdmitter: true, config: func(c *abandonCounter, a sliceAdmitter) *Config {
+			return NewConfig().WithRequestHandlingDataProducers(c).WithDataProducerPlugins(c).WithScreeners(c).
+				WithAdmissionPlugins(a, c).WithPreRequestPlugins(c)
+		}},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			scheduler := &scriptedScheduler{errs: []error{errSaturated}, result: requeueSchedulingResult()}
+			dir, ctx, _ := newRequeueDirector(t, scheduler)
+			counter := &abandonCounter{}
+			admitter := sliceAdmitter{abandoned: new(int)}
+			dir.requestControlPlugins = *tc.config(counter, admitter)
+
+			_, err := handleRequeueRequest(ctx, t, dir, "every-list-"+tc.name)
+
+			require.NoError(t, err)
+			require.Equal(t, 1, counter.abandoned)
+			if tc.sliceAdmitter {
+				require.Equal(t, 1, *admitter.abandoned)
+			}
+		})
+	}
+}
