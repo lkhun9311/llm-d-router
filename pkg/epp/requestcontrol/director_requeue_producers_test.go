@@ -203,3 +203,24 @@ func TestHandleRequestRequeueRecordsSecondPassAdmission(t *testing.T) {
 		})
 	}
 }
+
+// TestHandleRequestRequeueReleasesReservationWhenPreRequestFails checks that a
+// re-queued request whose second attempt schedules and then fails in PreRequest
+// keeps its second reservation through PreRequest and releases it once.
+func TestHandleRequestRequeueReleasesReservationWhenPreRequestFails(t *testing.T) {
+	scheduler := &scriptedScheduler{errs: []error{errSaturated}, result: requeueSchedulingResult()}
+	dir, ctx, flowController := newRequeueDirector(t, scheduler)
+	var eventsAtPreRequest []string
+	failure := errcommon.Error{Code: errcommon.Internal, Msg: "pre-request failed"}
+	dir.requestControlPlugins = *NewConfig().WithAdmissionPlugins(newMockAdmissionPlugin("admit", nil)).
+		WithPreRequestPlugins(&mockPreRequestPlugin{name: "fails", err: failure, modifyFn: func(*fwksched.InferenceRequest) {
+			eventsAtPreRequest = append([]string(nil), flowController.events...)
+		}})
+
+	_, err := handleRequeueRequest(ctx, t, dir, "pre-request-fails")
+
+	require.Error(t, err)
+	require.Equal(t, []string{requeueEventEnqueue, requeueEventRelease, requeueEventEnqueue}, eventsAtPreRequest,
+		"the second reservation is held while PreRequest runs")
+	require.Equal(t, []string{requeueEventEnqueue, requeueEventRelease, requeueEventEnqueue, requeueEventRelease}, flowController.events)
+}

@@ -331,3 +331,55 @@ func TestFlowItem_Finalize_RecordsQueueDurationFromQueueStart(t *testing.T) {
 	assert.InDelta(t, simulatedLag.Seconds(), hist.GetSampleSum(), 1e-6,
 		"the earlier pass is not counted again")
 }
+
+// TestFlowItem_Finalize_RecordsFailedPassFromQueueStart checks that a carried
+// pass that ends in a rejection or eviction measures only its own wait.
+func TestFlowItem_Finalize_RecordsFailedPassFromQueueStart(t *testing.T) {
+	t.Parallel()
+	metrics.Register()
+
+	testCases := []struct {
+		name    string
+		err     error
+		outcome types.QueueOutcome
+	}{
+		{name: "rejected", err: fmt.Errorf("%w: %w", types.ErrRejected, types.ErrQueueAtCapacity), outcome: types.QueueOutcomeRejectedCapacity},
+		{name: "evicted", err: fmt.Errorf("%w: %w", types.ErrEvicted, types.ErrTTLExpired), outcome: types.QueueOutcomeEvictedTTL},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			const lag = 250 * time.Millisecond
+			flowID := "failed-pass-duration-" + tc.name
+			fakeClock := testclock.NewFakeClock(time.Date(2026, time.January, 1, 0, 0, 0, 0, time.UTC))
+			req := mocks.NewMockFlowControlRequest(100, "req-"+tc.name, flowcontrol.FlowKey{ID: flowID, Priority: 0})
+			item := NewItem(context.Background(), req, time.Minute, fakeClock.Now().Add(-30*time.Second), fakeClock, logr.Discard())
+			item.MeasureQueueDurationFrom(fakeClock.Now())
+
+			fakeClock.Step(lag)
+			item.FinalizeWithError(tc.err)
+
+			require.Equal(t, tc.outcome, item.FinalState().Outcome)
+			families, err := ctrlmetrics.Registry.Gather()
+			require.NoError(t, err)
+			var hist *dto.Histogram
+			for _, mf := range families {
+				if mf.GetName() != "llm_d_epp_flow_control_request_queue_duration_seconds" {
+					continue
+				}
+				for _, m := range mf.GetMetric() {
+					labels := map[string]string{}
+					for _, lp := range m.GetLabel() {
+						labels[lp.GetName()] = lp.GetValue()
+					}
+					if labels["fairness_id"] == flowID && labels["outcome"] == tc.outcome.String() {
+						hist = m.GetHistogram()
+					}
+				}
+			}
+			require.NotNil(t, hist)
+			assert.Equal(t, uint64(1), hist.GetSampleCount())
+			assert.InDelta(t, lag.Seconds(), hist.GetSampleSum(), 1e-6)
+		})
+	}
+}
