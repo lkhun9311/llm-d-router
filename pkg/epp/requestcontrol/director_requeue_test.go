@@ -31,6 +31,7 @@ import (
 
 	errcommon "github.com/llm-d/llm-d-router/pkg/common/error"
 	reqcommon "github.com/llm-d/llm-d-router/pkg/common/request"
+	"github.com/llm-d/llm-d-router/pkg/epp/datalayer"
 	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/contracts/mocks"
 	fctypes "github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/types"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
@@ -105,11 +106,17 @@ type scriptedScheduler struct {
 	result     *fwksched.SchedulingResult
 	calls      int
 	onSchedule func(call int, request *fwksched.InferenceRequest)
+	// endpointData records, per call, whether the first endpoint carries mockProducedDataKey.
+	endpointData []bool
 }
 
-func (s *scriptedScheduler) Schedule(_ context.Context, request *fwksched.InferenceRequest, _ []fwksched.Endpoint) (*fwksched.SchedulingResult, error) {
+func (s *scriptedScheduler) Schedule(_ context.Context, request *fwksched.InferenceRequest, endpoints []fwksched.Endpoint) (*fwksched.SchedulingResult, error) {
 	call := s.calls
 	s.calls++
+	if len(endpoints) > 0 {
+		_, ok := endpoints[0].Get(mockProducedDataKey)
+		s.endpointData = append(s.endpointData, ok)
+	}
 	if s.onSchedule != nil {
 		s.onSchedule(call, request)
 	}
@@ -715,4 +722,36 @@ func TestHandleRequestNoRequeueWhileProducerRuns(t *testing.T) {
 			require.Equal(t, []string{requeueEventEnqueue, requeueEventRelease}, flowController.events)
 		})
 	}
+}
+
+// firstAttemptEndpointProducer writes endpoint data on its first run only.
+type firstAttemptEndpointProducer struct{ runs int }
+
+func (p *firstAttemptEndpointProducer) TypedName() fwkplugin.TypedName {
+	return fwkplugin.TypedName{Type: "first-attempt-endpoint", Name: "first-attempt-endpoint"}
+}
+func (p *firstAttemptEndpointProducer) Produces() map[fwkplugin.DataKey]any {
+	return map[fwkplugin.DataKey]any{mockProducedDataKey: mockProducedDataType{}}
+}
+func (p *firstAttemptEndpointProducer) Produce(_ context.Context, _ *fwksched.InferenceRequest, endpoints []fwksched.Endpoint) error {
+	p.runs++
+	if p.runs == 1 {
+		endpoints[0].Put(mockProducedDataKey, mockProducedDataType{value: 1})
+	}
+	return nil
+}
+
+// TestHandleRequestRequeueStartsFromFreshEndpointData checks that endpoint data
+// written during the first attempt is not visible to the second.
+func TestHandleRequestRequeueStartsFromFreshEndpointData(t *testing.T) {
+	scheduler := &scriptedScheduler{errs: []error{errSaturated}, result: requeueSchedulingResult()}
+	dir, ctx, _ := newRequeueDirector(t, scheduler)
+	producer := &firstAttemptEndpointProducer{}
+	datalayer.RegisterScopeSpecs([]fwkplugin.Plugin{producer})
+	dir.requestControlPlugins = *NewConfig().WithAdmissionPlugins(newMockAdmissionPlugin("admit", nil)).WithDataProducerPlugins(producer)
+
+	_, err := handleRequeueRequest(ctx, t, dir, "fresh-endpoints")
+
+	require.NoError(t, err)
+	require.Equal(t, []bool{true, false}, scheduler.endpointData)
 }
