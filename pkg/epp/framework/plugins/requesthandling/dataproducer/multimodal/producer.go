@@ -306,6 +306,10 @@ func (p *Producer) Produce(ctx context.Context, request *scheduling.InferenceReq
 
 	p.recordItemLookups(requestItems)
 
+	// A timed-out run must not publish state the next run or PreRequest reads.
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if request != nil && request.RequestID != "" {
 		p.pluginState.Write(request.RequestID, plugin.StateKey(ProducerType), &requestState{items: requestItems})
 	}

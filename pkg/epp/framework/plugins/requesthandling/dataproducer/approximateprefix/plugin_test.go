@@ -1532,3 +1532,17 @@ func TestAttemptAbandoned_DropsProduceState(t *testing.T) {
 	_, err = p.PluginState().Read(req.RequestID, key)
 	require.ErrorIs(t, err, plugin.ErrNotFound)
 }
+
+// TestProduce_CancelledContextWritesNoState verifies that Produce after a timeout leaves no state for PreRequest.
+func TestProduce_CancelledContextWritesNoState(t *testing.T) {
+	disableMinBlockSizeClamp(t)
+	p, err := newDataProducer(context.Background(), "test-producer", config{BlockSizeTokens: 1}, testHandle())
+	require.NoError(t, err)
+	req := &fwksched.InferenceRequest{RequestID: "req-cancelled", Body: tokenizedBody([]uint32{1})}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	require.ErrorIs(t, p.Produce(ctx, req, nil), context.Canceled)
+	_, err = p.PluginState().Read(req.RequestID, plugin.StateKey(p.typedName.Name))
+	require.ErrorIs(t, err, plugin.ErrNotFound)
+}

@@ -415,6 +415,10 @@ func (p *dataProducer) Produce(ctx context.Context, request *fwksched.InferenceR
 		BlockSize:                 blockSize,
 	}
 
+	// A timed-out run must not publish state the next run or PreRequest reads.
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	p.pluginState.Write(request.RequestID, plugin.StateKey(p.typedName.Name), state)
 
 	return nil

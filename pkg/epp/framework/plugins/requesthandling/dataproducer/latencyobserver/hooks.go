@@ -93,7 +93,7 @@ func (p *Observer) AttemptAbandoned(_ context.Context, request *fwksched.Inferen
 // carried before this request landed. Reading it there instead would race:
 // inflight-load-producer increments its counters in its own PreRequest, and hook
 // order between plugins is undefined. Produce is DAG-ordered.
-func (p *Observer) Produce(_ context.Context, request *fwksched.InferenceRequest, endpoints []fwksched.Endpoint) error {
+func (p *Observer) Produce(ctx context.Context, request *fwksched.InferenceRequest, endpoints []fwksched.Endpoint) error {
 	if request == nil || request.RequestID == "" || p.PluginState == nil {
 		return nil
 	}
@@ -103,6 +103,10 @@ func (p *Observer) Produce(_ context.Context, request *fwksched.InferenceRequest
 			continue
 		}
 		pinned[endpoint.GetMetadata().ID.String()] = readInFlightRequests(endpoint, p.inFlightLoadDataKey)
+	}
+	// A timed-out run must not publish state the next run or PreRequest reads.
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	p.PluginState.Write(request.RequestID, inflightStateKey, pinned)
 	return nil
