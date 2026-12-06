@@ -80,6 +80,13 @@ Request control runs once per request before any scheduling profiles:
 6. Admission plugins may reject the request
 7. The scheduler runs the configured scheduling profiles using the filtered candidate set
 
+When flow control admitted the request and every candidate endpoint was at the limit of a saturation
+detector filter, the request goes back to flow control once, and the flow-control part of step 1 and
+steps 2 to 7 run again. Request headers are not processed again. Before the second attempt, request
+attributes return to their values before admission, and plugins implementing `AttemptAbandoned`
+release the state they keep for the first attempt. An attempt in which a data producer timed out is
+not retried, because that producer may still be running.
+
 A data producer runs in exactly one of steps 3 and 5. `requestHandler.dataProducers` lists the
 producers that run during request handling, in step 3:
 
