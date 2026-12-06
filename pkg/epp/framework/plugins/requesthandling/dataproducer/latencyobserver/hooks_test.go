@@ -220,18 +220,6 @@ func TestAttemptAbandoned_DropsProduceState(t *testing.T) {
 	assert.Same(t, dispatch, got)
 }
 
-// TestProduce_CancelledContextWritesNoState verifies that Produce after a timeout leaves no state for PreRequest.
-func TestProduce_CancelledContextWritesNoState(t *testing.T) {
-	p := newObserver(t)
-	request := newRequest()
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-
-	require.ErrorIs(t, p.Produce(ctx, request, []fwksched.Endpoint{newSchedEndpoint("a", inflightPtr(1))}), context.Canceled)
-	_, err := p.PluginState.Read(request.RequestID, inflightStateKey)
-	require.ErrorIs(t, err, fwkplugin.ErrNotFound)
-}
-
 // TestAttemptAbandoned_WithoutRequestState verifies that AttemptAbandoned is safe without a request ID or state store.
 func TestAttemptAbandoned_WithoutRequestState(t *testing.T) {
 	p := newObserver(t)

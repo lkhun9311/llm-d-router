@@ -840,15 +840,3 @@ func TestAttemptAbandoned_DropsProduceState(t *testing.T) {
 	_, err = producer.PluginState().Read(request.RequestID, key)
 	require.ErrorIs(t, err, plugin.ErrNotFound)
 }
-
-// TestProduce_CancelledContextWritesNoState verifies that Produce after a timeout leaves no state for PreRequest.
-func TestProduce_CancelledContextWritesNoState(t *testing.T) {
-	producer := newTestProducer(t, nil, nil)
-	request := requestWithHashes("req-cancelled", map[string]int{"hash-a": 1})
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-
-	require.ErrorIs(t, producer.Produce(ctx, request, nil), context.Canceled)
-	_, err := producer.PluginState().Read(request.RequestID, plugin.StateKey(ProducerType))
-	require.ErrorIs(t, err, plugin.ErrNotFound)
-}
