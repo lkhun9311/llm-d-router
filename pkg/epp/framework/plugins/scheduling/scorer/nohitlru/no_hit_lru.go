@@ -44,6 +44,7 @@ const (
 // compile-time type assertions
 var _ scheduling.Scorer = &NoHitLRU{}
 var _ fwkrh.PreRequest = &NoHitLRU{}
+var _ fwkrh.AttemptAbandoned = &NoHitLRU{}
 var _ plugin.ConsumerPlugin = &NoHitLRU{}
 var _ plugin.StateDumper = &NoHitLRU{}
 
@@ -311,6 +312,15 @@ func (s *NoHitLRU) Score(ctx context.Context, request *scheduling.InferenceReque
 
 	logger.Info("Cold request detected, scoring endpoints by LRU")
 	return s.scoreColdRequestByLRU(endpoints)
+}
+
+// AttemptAbandoned drops the cold-request state Score recorded for an abandoned scheduling attempt.
+// PreRequest would otherwise read it when this scorer does not run in the next attempt.
+func (s *NoHitLRU) AttemptAbandoned(_ context.Context, request *scheduling.InferenceRequest) {
+	if request == nil {
+		return
+	}
+	s.pluginState.DeleteKey(request.RequestID, plugin.StateKey(s.typedName.String()))
 }
 
 // PreRequest is called before a request is sent to the target endpoint.

@@ -100,6 +100,7 @@ func TestHandleRequestRequeueAfterProducerError(t *testing.T) {
 
 			require.NoError(t, err)
 			require.Equal(t, 2, scheduler.calls)
+			require.Equal(t, 2, producer.calls, "the producer runs again on the second attempt")
 		})
 	}
 }

@@ -711,3 +711,31 @@ func TestDumpStateConcurrentWithPreRequest(t *testing.T) {
 func (h *fakeHandle) SchedulingProfileNames() sets.Set[string] {
 	return nil
 }
+
+// TestNoHitLRUAttemptAbandonedSkipsLRUUpdate checks that PreRequest does not
+// record a cold request for an attempt in which the scorer did not run, after
+// the attempt that scored it was abandoned.
+func TestNoHitLRUAttemptAbandonedSkipsLRUUpdate(t *testing.T) {
+	ctx := context.Background()
+	scorer := nohitlru.NewNoHitLRU(ctx, nohitlru.NoHitLRUType, nil)
+	endpointA := newColdNS("pod-a")
+	endpointB := newColdNS("pod-b")
+	endpoints := []scheduling.Endpoint{endpointA, endpointB}
+	before := scorer.Score(ctx, &scheduling.InferenceRequest{RequestID: "probe-before"}, endpoints)
+
+	request := &scheduling.InferenceRequest{RequestID: "abandoned"}
+	scorer.Score(ctx, request, endpoints)
+	scorer.AttemptAbandoned(ctx, request)
+	scorer.AttemptAbandoned(ctx, nil)
+	if err := scorer.PreRequest(ctx, request, &scheduling.SchedulingResult{
+		PrimaryProfileName: "primary",
+		ProfileResults:     map[string]*scheduling.ProfileRunResult{"primary": {TargetEndpoints: []scheduling.Endpoint{endpointA}}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	after := scorer.Score(ctx, &scheduling.InferenceRequest{RequestID: "probe-after"}, endpoints)
+	if diff := cmp.Diff(before, after); diff != "" {
+		t.Errorf("the abandoned attempt's cold state moved the LRU order (-before +after):\n%s", diff)
+	}
+}

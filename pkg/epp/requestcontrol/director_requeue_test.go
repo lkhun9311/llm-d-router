@@ -515,7 +515,9 @@ func TestHandleRequestRequeueStartsFromAttributesBeforeAdmission(t *testing.T) {
 		},
 	}
 	dir, ctx, _ := newRequeueDirector(t, scheduler)
-	header := &mockRequestHeaderPlugin{name: "requeue-header", attributeKey: requeueLifetimeKey, attributeValue: "request-lifetime"}
+	headerRuns := 0
+	header := &mockRequestHeaderPlugin{name: "requeue-header", attributeKey: requeueLifetimeKey, attributeValue: "request-lifetime",
+		modifyFn: func(*fwksched.InferenceRequest) { headerRuns++ }}
 	producer := &attemptStateProducer{held: map[string]struct{}{}}
 	cfg := NewConfig().WithAdmissionPlugins(newMockAdmissionPlugin("admit", nil))
 	cfg.AddPlugins(header, producer)
@@ -529,6 +531,7 @@ func TestHandleRequestRequeueStartsFromAttributesBeforeAdmission(t *testing.T) {
 	require.Equal(t, 1, producer.attempts, "the abandoned attempt releases its state once")
 	require.Zero(t, producer.abandoned, "a request that continues is not abandoned")
 	require.Contains(t, producer.held, "isolated", "the second attempt's state stays for PreRequest")
+	require.Equal(t, 1, headerRuns, "request headers are processed once")
 }
 
 // admittingWithoutRelease admits every request through flow control and does
