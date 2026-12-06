@@ -18,6 +18,7 @@ package requestcontrol
 
 import (
 	"context"
+	"fmt"
 	"sync"
 	"testing"
 	"time"
@@ -45,8 +46,16 @@ const (
 	requeueEventRelease = "release"
 )
 
-// requeueFlowController dispatches every request and records the order of
-// enqueues and reservation releases.
+// requeuePass is the outcome flow control gives one pass of a request.
+type requeuePass struct {
+	outcome fctypes.QueueOutcome
+	err     error
+	// delay is how long the pass waits in flow control.
+	delay time.Duration
+}
+
+// requeueFlowController returns passes[i] for pass i, and dispatches every pass
+// beyond them at once, and records the order of enqueues and reservation releases.
 // It stamps a later enqueue time on each pass unless the request carries one,
 // as the FlowController does.
 type requeueFlowController struct {
@@ -54,12 +63,18 @@ type requeueFlowController struct {
 	events       []string
 	enqueueTimes []time.Time
 	firstStamp   time.Time
-	delay        time.Duration
+	passes       []requeuePass
 }
 
 func (f *requeueFlowController) EnqueueAndWait(_ context.Context, req flowcontrol.FlowControlRequest) (fctypes.QueueOutcome, error) {
-	if f.delay > 0 {
-		time.Sleep(f.delay)
+	f.mu.Lock()
+	pass := requeuePass{outcome: fctypes.QueueOutcomeDispatched}
+	if n := len(f.enqueueTimes); n < len(f.passes) {
+		pass = f.passes[n]
+	}
+	f.mu.Unlock()
+	if pass.delay > 0 {
+		time.Sleep(pass.delay)
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -73,7 +88,7 @@ func (f *requeueFlowController) EnqueueAndWait(_ context.Context, req flowcontro
 		}
 	}
 	f.enqueueTimes = append(f.enqueueTimes, enqueueTime)
-	return fctypes.QueueOutcomeDispatched, nil
+	return pass.outcome, pass.err
 }
 
 func (f *requeueFlowController) ReleaseDispatchReservation(string) {
@@ -225,15 +240,60 @@ func TestHandleRequestRequeueCarriesEnqueueTime(t *testing.T) {
 
 // TestHandleRequestRequeueSumsQueueDuration checks that the queue duration
 // reported to the client covers both passes through flow control.
+// Only the first pass waits, so a duration that keeps the last pass alone stays near zero.
 func TestHandleRequestRequeueSumsQueueDuration(t *testing.T) {
 	scheduler := &scriptedScheduler{errs: []error{errSaturated}, result: requeueSchedulingResult()}
 	dir, ctx, flowController := newRequeueDirector(t, scheduler)
-	flowController.delay = 20 * time.Millisecond
+	firstPass := 200 * time.Millisecond
+	flowController.passes = []requeuePass{{outcome: fctypes.QueueOutcomeDispatched, delay: firstPass}}
 
 	reqCtx, err := handleRequeueRequest(ctx, t, dir, "summed")
 
 	require.NoError(t, err)
-	require.GreaterOrEqual(t, reqCtx.FlowControlQueueDuration, 2*flowController.delay)
+	require.GreaterOrEqual(t, reqCtx.FlowControlQueueDuration, firstPass)
+}
+
+// TestHandleRequestRequeueRejectedOnSecondPass checks a request that flow
+// control rejects or evicts on its second pass.
+// The client gets the status flow control returns, and no reservation is
+// released for the pass that was not dispatched.
+func TestHandleRequestRequeueRejectedOnSecondPass(t *testing.T) {
+	testCases := []struct {
+		name       string
+		outcome    fctypes.QueueOutcome
+		err        error
+		wantCode   string
+		wantReason errcommon.RequestDroppedReason
+	}{
+		{name: "ttl_expired", outcome: fctypes.QueueOutcomeEvictedTTL, err: fmt.Errorf("%w: %w", fctypes.ErrEvicted, fctypes.ErrTTLExpired),
+			wantCode: errcommon.ResourceExhausted, wantReason: errcommon.RequestDroppedReasonTTLExpired},
+		{name: "queue_at_capacity", outcome: fctypes.QueueOutcomeRejectedCapacity, err: fmt.Errorf("%w: %w", fctypes.ErrRejected, fctypes.ErrQueueAtCapacity),
+			wantCode: errcommon.ResourceExhausted, wantReason: errcommon.RequestDroppedReasonSaturated},
+		{name: "context_cancelled", outcome: fctypes.QueueOutcomeEvictedContextCancelled, err: fmt.Errorf("%w: %w", fctypes.ErrEvicted, fctypes.ErrContextCancelled),
+			wantCode: errcommon.ServiceUnavailable, wantReason: errcommon.RequestDroppedReasonContextCancelled},
+		{name: "shutting_down", outcome: fctypes.QueueOutcomeRejectedOther, err: fmt.Errorf("%w: %w", fctypes.ErrRejected, fctypes.ErrFlowControllerNotRunning),
+			wantCode: errcommon.ServiceUnavailable, wantReason: errcommon.RequestDroppedReasonShuttingDown},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			scheduler := &scriptedScheduler{errs: []error{errSaturated}, result: requeueSchedulingResult()}
+			dir, ctx, flowController := newRequeueDirector(t, scheduler)
+			flowController.passes = []requeuePass{
+				{outcome: fctypes.QueueOutcomeDispatched},
+				{outcome: tc.outcome, err: tc.err},
+			}
+
+			reqCtx, err := handleRequeueRequest(ctx, t, dir, "second-pass-"+tc.name)
+
+			var typedErr errcommon.Error
+			require.ErrorAs(t, err, &typedErr)
+			require.Equal(t, tc.wantCode, typedErr.Code)
+			require.Equal(t, string(tc.wantReason), typedErr.Headers[errcommon.RequestDroppedReasonHeaderKey])
+			require.False(t, reqCtx.FlowControlAdmitted, "the request was not admitted on its last pass")
+			require.Equal(t, 1, scheduler.calls)
+			require.Equal(t, []string{requeueEventEnqueue, requeueEventRelease, requeueEventEnqueue}, flowController.events)
+		})
+	}
 }
 
 // TestHandleRequestRequeueBound checks that a request rejected again after

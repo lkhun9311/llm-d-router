@@ -227,6 +227,11 @@ func (p *Producer) targetEncodeEndpoints(ctx context.Context, schedulingResult *
 	return nil
 }
 
+// AttemptAbandoned drops the request state Produce wrote for an abandoned attempt.
+func (p *Producer) AttemptAbandoned(_ context.Context, request *scheduling.InferenceRequest) {
+	p.pluginState.DeleteKey(request.RequestID, plugin.StateKey(ProducerType))
+}
+
 // RequestAbandoned releases the per-request state when the request is abandoned
 // before reaching PreRequest.
 func (p *Producer) RequestAbandoned(_ context.Context, request *scheduling.InferenceRequest) {

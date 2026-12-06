@@ -28,6 +28,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"k8s.io/apimachinery/pkg/types"
 
+	errcommon "github.com/llm-d/llm-d-router/pkg/common/error"
 	"github.com/llm-d/llm-d-router/pkg/epp/datalayer"
 	"github.com/llm-d/llm-d-router/pkg/epp/flowcontrol/contracts/mocks"
 	fwkdl "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/datalayer"
@@ -97,6 +98,49 @@ func (s *loadStep) Filter(_ context.Context, _ *fwksched.InferenceRequest, endpo
 	s.onFilter(s.calls, endpoints)
 	s.calls++
 	return endpoints
+}
+
+// TestHandleRequestRequeuedWaitsWhileSaturated runs the same race in requests
+// mode when the other request does not complete.
+// The re-queued request waits in flow control without a dispatch reservation
+// and leaves with the TTL rejection when its carried budget runs out.
+func TestHandleRequestRequeuedWaitsWhileSaturated(t *testing.T) {
+	dir, ctx := newSinglePodDirector(t, nil)
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	plugin, err := concurrency.ConcurrencyDetectorFactory("race-detector-saturated",
+		json.NewDecoder(strings.NewReader(`{"concurrencyMode":"requests","maxConcurrency":3,"headroom":0,"failOpen":false}`)), testutils.NewTestHandle(ctx))
+	require.NoError(t, err)
+	detector := plugin.(concurrencyDetector)
+	meta := &fwkdl.EndpointMetadata{ID: types.NamespacedName{Name: "pod1", Namespace: "default"}, Address: "192.168.1.100", Port: "8000"}
+	pod := fwkdl.NewEndpoint(meta, nil)
+	pod.GetAttributes().Put(attrconcurrency.InFlightLoadDataKey, &attrconcurrency.InFlightLoad{Requests: 2})
+	idle := fwkdl.NewEndpoint(meta, nil)
+	h := newRealFlowControlHarness(t, realFlowControlOpts{
+		candidates: []fwkdl.Endpoint{pod},
+		detector:   detector,
+		requestTTL: 300 * time.Millisecond,
+	})
+	dir.admissionController = h.ac
+	dir.endpointCandidates = &mocks.MockEndpointCandidates{Candidates: []fwkdl.Endpoint{pod}}
+	step := &loadStep{onFilter: func(int, []fwksched.Endpoint) {
+		pod.GetAttributes().Put(attrconcurrency.InFlightLoadDataKey, &attrconcurrency.InFlightLoad{Requests: 3})
+	}}
+	datalayer.RegisterScopeSpecs([]fwkplugin.Plugin{step, detector})
+	profile := scheduling.NewSchedulerProfile().
+		WithFilters(step, detector).
+		WithPicker(maxscore.NewMaxScorePicker(picker.DefaultMaxNumOfEndpoints))
+	dir.scheduler = scheduling.NewSchedulerWithConfig(scheduling.NewSchedulerConfig(single.NewSingleProfileHandler(),
+		map[string]fwksched.SchedulerProfile{"default": profile}))
+
+	_, err = handleRequeueRequest(ctx, t, dir, "race-saturated")
+
+	var typedErr errcommon.Error
+	require.ErrorAs(t, err, &typedErr)
+	require.Equal(t, errcommon.ResourceExhausted, typedErr.Code)
+	require.Equal(t, string(errcommon.RequestDroppedReasonTTLExpired), typedErr.Headers[errcommon.RequestDroppedReasonHeaderKey])
+	require.Equal(t, 1, step.calls, "the request is not dispatched again while the pod is full")
+	require.Zero(t, detector.Saturation(ctx, []fwkdl.Endpoint{idle}), "no dispatch reservation is left")
 }
 
 // TestHandleRequestRequeuesReleaseThenReject runs the race from issue #2881

@@ -1765,11 +1765,14 @@ func TestFlowController_EnqueueAndWait_CarriesEnqueueTime(t *testing.T) {
 	t.Parallel()
 
 	testCases := []struct {
-		name    string
-		carried time.Duration // Before the clock's now; zero means a first pass.
+		name string
+		// carried is how long before the clock's now the carried time lies.
+		// Zero means a first pass, and a negative value a carried time in the future.
+		carried time.Duration
 	}{
 		{name: "first_pass"},
 		{name: "later_pass", carried: 30 * time.Second},
+		{name: "future_carried_time_is_replaced", carried: -30 * time.Second},
 	}
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1786,9 +1789,11 @@ func TestFlowController_EnqueueAndWait_CarriesEnqueueTime(t *testing.T) {
 			now := h.clock.Now()
 			req := &carryingRequest{MockFlowControlRequest: newTestRequest(flowcontrol.FlowKey{ID: "carried", Priority: 0})}
 			want := now
+			if tc.carried != 0 {
+				req.carried = now.Add(-tc.carried)
+			}
 			if tc.carried > 0 {
-				want = now.Add(-tc.carried)
-				req.carried = want
+				want = req.carried
 			}
 
 			outcome, err := h.fc.EnqueueAndWait(t.Context(), req)
@@ -1824,4 +1829,48 @@ func TestFlowController_EnqueueAndWait_CarriedEnqueueTimeSpendsTTL(t *testing.T)
 	require.ErrorIs(t, err, types.ErrTTLExpired)
 	assert.NotEqual(t, types.QueueOutcomeDispatched, outcome)
 	assert.False(t, submitted, "a request whose budget is spent is not queued again")
+}
+
+// TestFlowController_EnqueueAndWait_CarriedPassMeasuresOwnQueueDuration checks that
+// the queue duration of a later pass starts when that pass is enqueued.
+func TestFlowController_EnqueueAndWait_CarriedPassMeasuresOwnQueueDuration(t *testing.T) {
+	t.Parallel()
+	metrics.Register()
+	const (
+		flowID = "carried-pass-duration"
+		queued = 250 * time.Millisecond
+	)
+	var h *testHarness
+	processor := &mockProcessor{
+		SubmitFunc: func(item *internal.FlowItem) error {
+			h.mockClock.Step(queued)
+			go item.FinalizeWithError(nil)
+			return nil
+		},
+	}
+	h = newUnitHarness(t.Context(), t, &Config{DefaultRequestTTL: time.Minute}, nil, processor)
+	req := &carryingRequest{
+		MockFlowControlRequest: newTestRequest(flowcontrol.FlowKey{ID: flowID, Priority: 0}),
+		carried:                h.clock.Now().Add(-30 * time.Second),
+	}
+
+	_, err := h.fc.EnqueueAndWait(t.Context(), req)
+	require.NoError(t, err)
+
+	families, err := ctrlmetrics.Registry.Gather()
+	require.NoError(t, err)
+	var hist *dto.Histogram
+	for _, mf := range families {
+		if mf.GetName() != "llm_d_epp_flow_control_request_queue_duration_seconds" {
+			continue
+		}
+		for _, m := range mf.GetMetric() {
+			if hasLabels(m, map[string]string{"fairness_id": flowID}) {
+				hist = m.GetHistogram()
+			}
+		}
+	}
+	require.NotNil(t, hist)
+	assert.Equal(t, uint64(1), hist.GetSampleCount())
+	assert.InDelta(t, queued.Seconds(), hist.GetSampleSum(), 1e-6, "the earlier pass is not counted again")
 }

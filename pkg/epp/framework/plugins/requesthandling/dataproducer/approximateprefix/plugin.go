@@ -64,6 +64,7 @@ var minBlockSizeTokens = 64
 
 var (
 	_ fwkrh.DataProducer                = &dataProducer{}
+	_ fwkrh.AttemptAbandoned            = &dataProducer{}
 	_ fwkrh.PreRequest                  = &dataProducer{}
 	_ fwkrh.ResponseBodyProcessor       = &dataProducer{}
 	_ plugin.StateDumper                = &dataProducer{}
@@ -1030,6 +1031,12 @@ func ApproxPrefixCacheFactory(name string, rawParameters *json.Decoder, handle p
 	}
 
 	return p, nil
+}
+
+// AttemptAbandoned drops the scheduling state Produce wrote for an abandoned attempt.
+// PreRequest would otherwise read it when the next attempt's Produce does not run.
+func (p *dataProducer) AttemptAbandoned(_ context.Context, request *fwksched.InferenceRequest) {
+	p.pluginState.DeleteKey(request.RequestID, plugin.StateKey(p.typedName.Name))
 }
 
 // RequestAbandoned releases the per-request state when the request is abandoned

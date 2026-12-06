@@ -34,6 +34,7 @@ import (
 
 var (
 	_ fwkrh.DataProducer          = &Observer{}
+	_ fwkrh.AttemptAbandoned      = &Observer{}
 	_ fwkrh.PreRequest            = &Observer{}
 	_ fwkrh.ResponseBodyProcessor = &Observer{}
 )
@@ -77,6 +78,15 @@ func (p *Observer) Consumes() fwkplugin.DataDependencies {
 	return fwkplugin.DataDependencies{
 		Required: map[fwkplugin.DataKey]any{p.inFlightLoadDataKey: attrconcurrency.InFlightLoad{}},
 	}
+}
+
+// AttemptAbandoned drops the candidate load Produce pinned for an abandoned attempt.
+// PreRequest would otherwise read it when the next attempt's Produce does not run.
+func (p *Observer) AttemptAbandoned(_ context.Context, request *fwksched.InferenceRequest) {
+	if request == nil || request.RequestID == "" || p.PluginState == nil {
+		return
+	}
+	p.PluginState.DeleteKey(request.RequestID, inflightStateKey)
 }
 
 // Produce pins every candidate's in-flight load, so PreRequest sees the load

@@ -1516,3 +1516,19 @@ func TestPrefixPluginMultiModalPrefixMatch(t *testing.T) {
 		})
 	}
 }
+
+// TestAttemptAbandoned_DropsProduceState verifies that an abandoned attempt drops the state written by Produce.
+func TestAttemptAbandoned_DropsProduceState(t *testing.T) {
+	disableMinBlockSizeClamp(t)
+	p, err := newDataProducer(context.Background(), "test-producer", config{BlockSizeTokens: 1}, testHandle())
+	require.NoError(t, err)
+	req := &fwksched.InferenceRequest{RequestID: "req-abandoned", Body: tokenizedBody([]uint32{1})}
+	key := plugin.StateKey(p.typedName.Name)
+
+	require.NoError(t, p.Produce(context.Background(), req, nil))
+	_, err = p.PluginState().Read(req.RequestID, key)
+	require.NoError(t, err)
+	p.AttemptAbandoned(context.Background(), req)
+	_, err = p.PluginState().Read(req.RequestID, key)
+	require.ErrorIs(t, err, plugin.ErrNotFound)
+}

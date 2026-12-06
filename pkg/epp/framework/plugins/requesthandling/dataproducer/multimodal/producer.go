@@ -71,6 +71,7 @@ var (
 	ProducedKey = attrmm.EncoderCacheMatchInfoKey
 
 	_ fwkrh.DataProducer          = &Producer{}
+	_ fwkrh.AttemptAbandoned      = &Producer{}
 	_ fwkrh.PreRequest            = &Producer{}
 	_ fwkrh.ResponseBodyProcessor = &Producer{}
 	_ fwkdl.EndpointExtractor     = &Producer{}

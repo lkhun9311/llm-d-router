@@ -1648,3 +1648,26 @@ func TestSpeculativeLifecycleRelease_RequestAbandonedAndDisabledMode(t *testing.
 		assert.Zero(t, pDisabled.speculative.Match(keys, nil)[podID])
 	})
 }
+
+// TestAttemptAbandoned_DropsProduceState verifies that an abandoned attempt drops both states written by Produce.
+func TestAttemptAbandoned_DropsProduceState(t *testing.T) {
+	ctx := utils.NewTestContext(t)
+	p := newProducerForProduceAndPreRequest(ctx, "test-abandoned", &fakeKVCacheIndexer{
+		computeFromTokens: func(context.Context, []uint32, string, []*kvblock.BlockExtraFeatures) ([]kvblock.BlockHash, error) {
+			return []kvblock.BlockHash{1}, nil
+		},
+	})
+	p.speculative = kvcache.NewSpeculativeIndex(time.Minute)
+	req := tokenizedRequest("req-abandoned", testBlockSize)
+
+	require.NoError(t, p.Produce(ctx, req, freshEndpoints()))
+	for _, key := range []plugin.StateKey{bestAvailableStateKey, blockKeysStateKey} {
+		_, err := p.pluginState.Read(req.RequestID, key)
+		require.NoError(t, err)
+	}
+	p.AttemptAbandoned(ctx, req)
+	for _, key := range []plugin.StateKey{bestAvailableStateKey, blockKeysStateKey} {
+		_, err := p.pluginState.Read(req.RequestID, key)
+		require.ErrorIs(t, err, plugin.ErrNotFound)
+	}
+}

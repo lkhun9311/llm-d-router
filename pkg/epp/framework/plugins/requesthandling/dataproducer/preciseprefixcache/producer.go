@@ -85,6 +85,7 @@ type PluginConfig struct {
 var (
 	_ fwkrh.DataProducer          = &Producer{}
 	_ fwkrh.RequestAbandoned      = &Producer{}
+	_ fwkrh.AttemptAbandoned      = &Producer{}
 	_ fwkrh.ResponseBodyProcessor = &speculativeLifecycleReleaser{}
 	_ plugin.StateDumper          = &Producer{}
 )

@@ -200,3 +200,22 @@ func TestResponseBody(t *testing.T) {
 		assert.Error(t, err, "dispatch record must not outlive the request")
 	})
 }
+
+// TestAttemptAbandoned_DropsProduceState verifies that an abandoned attempt drops only the state written by Produce.
+func TestAttemptAbandoned_DropsProduceState(t *testing.T) {
+	ctx := context.Background()
+	p := newObserver(t)
+	request := newRequest()
+	dispatch := &dispatchInfo{endpointID: testEndpointID}
+	p.PluginState.Write(request.RequestID, dispatchStateKey, dispatch)
+
+	require.NoError(t, p.Produce(ctx, request, []fwksched.Endpoint{newSchedEndpoint("a", inflightPtr(1))}))
+	_, err := p.PluginState.Read(request.RequestID, inflightStateKey)
+	require.NoError(t, err)
+	p.AttemptAbandoned(ctx, request)
+	_, err = p.PluginState.Read(request.RequestID, inflightStateKey)
+	require.ErrorIs(t, err, fwkplugin.ErrNotFound)
+	got, err := fwkplugin.ReadPluginStateKey[*dispatchInfo](p.PluginState, request.RequestID, dispatchStateKey)
+	require.NoError(t, err)
+	assert.Same(t, dispatch, got)
+}

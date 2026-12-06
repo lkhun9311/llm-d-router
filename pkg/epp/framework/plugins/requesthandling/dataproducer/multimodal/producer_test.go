@@ -826,3 +826,17 @@ func TestDumpStateConcurrentWithWrites(t *testing.T) {
 func (h *testHandle) SchedulingProfileNames() sets.Set[string] {
 	return nil
 }
+
+// TestAttemptAbandoned_DropsProduceState verifies that an abandoned attempt drops the state written by Produce.
+func TestAttemptAbandoned_DropsProduceState(t *testing.T) {
+	producer := newTestProducer(t, nil, nil)
+	request := requestWithHashes("req-abandoned", map[string]int{"hash-a": 1})
+	key := plugin.StateKey(ProducerType)
+
+	require.NoError(t, producer.Produce(context.Background(), request, nil))
+	_, err := producer.PluginState().Read(request.RequestID, key)
+	require.NoError(t, err)
+	producer.AttemptAbandoned(context.Background(), request)
+	_, err = producer.PluginState().Read(request.RequestID, key)
+	require.ErrorIs(t, err, plugin.ErrNotFound)
+}
