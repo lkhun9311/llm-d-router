@@ -1305,6 +1305,19 @@ func TestFlowControlRequestsTotalMetric(t *testing.T) {
 	require.Equal(t, float64(1), val)
 }
 
+func TestFlowControlRequeuedTotalMetric(t *testing.T) {
+	Reset()
+
+	const pool = "test-pool"
+	IncFlowControlRequeued("rejected-saturated", "0", pool)
+	val, err := testutil.GetCounterMetricValue(llmdFlowControlRequeuedTotal.WithLabelValues("rejected-saturated", "0", pool))
+	require.NoError(t, err)
+	require.Equal(t, float64(1), val)
+
+	Reset()
+	require.Zero(t, promtestutil.CollectAndCount(llmdFlowControlRequeuedTotal))
+}
+
 func TestRecordRequestTTFT(t *testing.T) {
 	Reset()
 	ctx := logutil.NewTestLoggerIntoContext(context.Background())

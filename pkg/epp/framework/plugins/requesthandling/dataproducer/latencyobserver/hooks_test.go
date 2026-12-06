@@ -231,3 +231,12 @@ func TestProduce_CancelledContextWritesNoState(t *testing.T) {
 	_, err := p.PluginState.Read(request.RequestID, inflightStateKey)
 	require.ErrorIs(t, err, fwkplugin.ErrNotFound)
 }
+
+// TestAttemptAbandoned_WithoutRequestState verifies that AttemptAbandoned is safe without a request ID or state store.
+func TestAttemptAbandoned_WithoutRequestState(t *testing.T) {
+	p := newObserver(t)
+	p.AttemptAbandoned(context.Background(), nil)
+	p.AttemptAbandoned(context.Background(), &fwksched.InferenceRequest{})
+	p.PluginState = nil
+	p.AttemptAbandoned(context.Background(), newRequest())
+}

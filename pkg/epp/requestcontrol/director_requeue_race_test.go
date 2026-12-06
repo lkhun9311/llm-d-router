@@ -41,7 +41,6 @@ import (
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/picker/maxscore"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/profilehandler/single"
 	"github.com/llm-d/llm-d-router/pkg/epp/scheduling"
-	testutils "github.com/llm-d/llm-d-router/test/utils"
 )
 
 // concurrencyDetector is the concurrency detector as flow control and the
@@ -109,7 +108,7 @@ func TestHandleRequestRequeuedWaitsWhileSaturated(t *testing.T) {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	plugin, err := concurrency.ConcurrencyDetectorFactory("race-detector-saturated",
-		json.NewDecoder(strings.NewReader(`{"concurrencyMode":"requests","maxConcurrency":3,"headroom":0,"failOpen":false}`)), testutils.NewTestHandle(ctx))
+		json.NewDecoder(strings.NewReader(`{"concurrencyMode":"requests","maxConcurrency":3,"headroom":0,"failOpen":false}`)), fwkplugin.NewEppHandle(ctx, nil))
 	require.NoError(t, err)
 	detector := plugin.(concurrencyDetector)
 	meta := &fwkdl.EndpointMetadata{ID: types.NamespacedName{Name: "pod1", Namespace: "default"}, Address: "192.168.1.100", Port: "8000"}
@@ -171,7 +170,7 @@ func TestHandleRequestRequeuesReleaseThenReject(t *testing.T) {
 
 			params := fmt.Sprintf(`{"concurrencyMode":%q,"maxConcurrency":3,"maxTokenConcurrency":100,"headroom":0,"failOpen":false}`, tc.mode)
 			// The data layer caches declared dependencies by plugin name, and the modes declare different keys.
-			plugin, err := concurrency.ConcurrencyDetectorFactory("race-detector-"+tc.mode, json.NewDecoder(strings.NewReader(params)), testutils.NewTestHandle(ctx))
+			plugin, err := concurrency.ConcurrencyDetectorFactory("race-detector-"+tc.mode, json.NewDecoder(strings.NewReader(params)), fwkplugin.NewEppHandle(ctx, nil))
 			require.NoError(t, err)
 			detector := plugin.(concurrencyDetector)
 

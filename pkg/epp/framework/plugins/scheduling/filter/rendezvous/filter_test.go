@@ -832,3 +832,13 @@ func TestAttemptAbandonedDropsSpill(t *testing.T) {
 		t.Fatal("the abandoned attempt's spill is still pending")
 	}
 }
+
+// TestAttemptAbandonedWithoutState checks that AttemptAbandoned is safe without
+// a request, a request ID, or a pending store.
+func TestAttemptAbandonedWithoutState(t *testing.T) {
+	f := newFilter(t, baseConfig(), nil)
+	f.AttemptAbandoned(t.Context(), nil)
+	f.AttemptAbandoned(t.Context(), &scheduling.InferenceRequest{})
+	f.pending = nil
+	f.AttemptAbandoned(t.Context(), &scheduling.InferenceRequest{RequestID: "no-store"})
+}

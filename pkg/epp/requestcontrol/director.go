@@ -1407,8 +1407,33 @@ func (d *Director) runResponseHeaderPlugins(ctx context.Context, request *fwksch
 // outside the store for the abandoned attempt.
 func (d *Director) abandonAttempt(ctx context.Context, request *fwksched.InferenceRequest, attributes fwksched.AttributeSnapshot) {
 	request.RestoreAttributes(attributes)
-	for _, p := range d.requestControlPlugins.attemptAbandonedPlugins {
-		p.AttemptAbandoned(ctx, request)
+	c := &d.requestControlPlugins
+	seen := map[fwkplugin.Plugin]struct{}{}
+	abandon := func(p fwkplugin.Plugin) {
+		if _, done := seen[p]; done {
+			return
+		}
+		seen[p] = struct{}{}
+		if a, ok := p.(fwkrh.AttemptAbandoned); ok {
+			a.AttemptAbandoned(ctx, request)
+		}
+	}
+	// A plugin is registered at every extension point it implements, so the lists overlap.
+	// Scheduling plugins that keep state for PreRequest are reached through the PreRequest list.
+	for _, p := range c.requestHandlingDataProducers {
+		abandon(p)
+	}
+	for _, p := range c.dataProducerPlugins {
+		abandon(p)
+	}
+	for _, p := range c.screeners {
+		abandon(p)
+	}
+	for _, p := range c.admissionPlugins {
+		abandon(p)
+	}
+	for _, p := range c.preRequestPlugins {
+		abandon(p)
 	}
 }
 

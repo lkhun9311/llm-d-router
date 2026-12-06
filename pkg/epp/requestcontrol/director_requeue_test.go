@@ -18,9 +18,11 @@ package requestcontrol
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -238,22 +240,26 @@ func TestHandleRequestRequeueCarriesEnqueueTime(t *testing.T) {
 		"second pass enqueue time %v, want the first pass %v", flowController.enqueueTimes[1], flowController.firstStamp)
 }
 
-// TestHandleRequestRequeueSumsQueueDuration checks that the queue duration
-// reported to the client is the sum of both passes through flow control.
-// The passes wait different times, so a duration that keeps one pass alone stays below the sum.
-func TestHandleRequestRequeueSumsQueueDuration(t *testing.T) {
-	scheduler := &scriptedScheduler{errs: []error{errSaturated}, result: requeueSchedulingResult()}
-	dir, ctx, flowController := newRequeueDirector(t, scheduler)
-	firstPass, secondPass := 100*time.Millisecond, 150*time.Millisecond
-	flowController.passes = []requeuePass{
-		{outcome: fctypes.QueueOutcomeDispatched, delay: firstPass},
-		{outcome: fctypes.QueueOutcomeDispatched, delay: secondPass},
-	}
+// TestFlowControlAdmissionSumsQueueDurationOverPasses checks that the queue
+// duration reported to the client is the exact sum of the dispatched passes.
+func TestFlowControlAdmissionSumsQueueDurationOverPasses(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		firstPass, secondPass := 100*time.Millisecond, 150*time.Millisecond
+		flowController := &requeueFlowController{passes: []requeuePass{
+			{outcome: fctypes.QueueOutcomeDispatched, delay: firstPass},
+			{outcome: fctypes.QueueOutcomeDispatched, delay: secondPass},
+		}}
+		admission := NewFlowControlAdmissionController(flowController, "test-pool", &mocks.MockEndpointCandidates{})
+		reqCtx := &handlers.RequestContext{
+			SchedulingRequest: &fwksched.InferenceRequest{RequestID: "summed", FairnessID: "flow"},
+			Request:           &handlers.Request{Headers: map[string]string{}},
+		}
 
-	reqCtx, err := handleRequeueRequest(ctx, t, dir, "summed")
+		require.NoError(t, admission.Admit(context.Background(), reqCtx, 0))
+		require.NoError(t, admission.Admit(context.Background(), reqCtx, 0))
 
-	require.NoError(t, err)
-	require.GreaterOrEqual(t, reqCtx.FlowControlQueueDuration, firstPass+secondPass)
+		require.Equal(t, firstPass+secondPass, reqCtx.FlowControlQueueDuration)
+	})
 }
 
 // stepAdmitter admits the first attempt and denies later ones with err.
@@ -299,12 +305,15 @@ func TestHandleRequestRequeueFailsBeforeSchedulingOnSecondAttempt(t *testing.T) 
 		candidates bool
 		screener   bool
 		admitter   bool
+		// untyped makes the Admitter deny with an error that is not an errcommon.Error.
+		untyped    bool
 		wantCode   string
 		wantReason errcommon.RequestDroppedReason
 	}{
 		{name: "no_candidates", candidates: true, wantCode: errcommon.ServiceUnavailable, wantReason: errcommon.RequestDroppedReasonNoEndpoints},
 		{name: "screened_out", screener: true, wantCode: errcommon.ServiceUnavailable, wantReason: errcommon.RequestDroppedReasonNoEndpoints},
 		{name: "admitter_denied", admitter: true, wantCode: errcommon.ResourceExhausted, wantReason: errcommon.RequestDroppedReasonOverQuota},
+		{name: "admitter_denied_untyped", admitter: true, untyped: true, wantCode: errcommon.Internal},
 	}
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -325,7 +334,11 @@ func TestHandleRequestRequeueFailsBeforeSchedulingOnSecondAttempt(t *testing.T) 
 				}})
 			}
 			if tc.admitter {
-				cfg = cfg.WithAdmissionPlugins(&stepAdmitter{err: denial})
+				var err error = denial
+				if tc.untyped {
+					err = errors.New("denied")
+				}
+				cfg = cfg.WithAdmissionPlugins(&stepAdmitter{err: err})
 			}
 			dir.requestControlPlugins = *cfg
 
@@ -516,4 +529,54 @@ func TestHandleRequestRequeueStartsFromAttributesBeforeAdmission(t *testing.T) {
 	require.Equal(t, 1, producer.attempts, "the abandoned attempt releases its state once")
 	require.Zero(t, producer.abandoned, "a request that continues is not abandoned")
 	require.Contains(t, producer.held, "isolated", "the second attempt's state stays for PreRequest")
+}
+
+// admittingWithoutRelease admits every request through flow control and does
+// not implement dispatch reservation release.
+type admittingWithoutRelease struct{ admits int }
+
+func (a *admittingWithoutRelease) Admit(_ context.Context, reqCtx *handlers.RequestContext, _ int) error {
+	a.admits++
+	reqCtx.FlowControlAdmitted = true
+	return nil
+}
+
+// TestHandleRequestRequeueWithoutReservationRelease checks the re-queue with an
+// admission controller that keeps no dispatch reservation.
+func TestHandleRequestRequeueWithoutReservationRelease(t *testing.T) {
+	scheduler := &scriptedScheduler{errs: []error{errSaturated}, result: requeueSchedulingResult()}
+	dir, ctx := newSinglePodDirector(t, nil)
+	admission := &admittingWithoutRelease{}
+	dir.admissionController = admission
+	dir.scheduler = scheduler
+
+	_, err := handleRequeueRequest(ctx, t, dir, "no-release")
+
+	require.NoError(t, err)
+	require.Equal(t, 2, admission.admits)
+	require.Equal(t, 2, scheduler.calls)
+}
+
+// TestHandleRequestRequeueResetsSetterConfiguredProducers checks that a
+// producer configured through WithDataProducerPlugins also releases its
+// attempt state.
+func TestHandleRequestRequeueResetsSetterConfiguredProducers(t *testing.T) {
+	scheduler := &scriptedScheduler{errs: []error{errSaturated}, result: requeueSchedulingResult()}
+	dir, ctx, _ := newRequeueDirector(t, scheduler)
+	producer := &attemptStateProducer{held: map[string]struct{}{}}
+	dir.requestControlPlugins = *NewConfig().WithAdmissionPlugins(newMockAdmissionPlugin("admit", nil)).WithDataProducerPlugins(producer)
+
+	_, err := handleRequeueRequest(ctx, t, dir, "setter")
+
+	require.NoError(t, err)
+	require.Equal(t, 1, producer.attempts)
+}
+
+// TestFlowControlRequestWithoutCarriedTime checks the adapter without a
+// request context to carry the enqueue time.
+func TestFlowControlRequestWithoutCarriedTime(t *testing.T) {
+	r := &flowControlRequest{}
+	r.CarryEnqueueTime(time.Now())
+	_, ok := r.CarriedEnqueueTime()
+	require.False(t, ok)
 }
