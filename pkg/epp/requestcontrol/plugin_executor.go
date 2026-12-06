@@ -79,6 +79,10 @@ func runProducers(ctx context.Context, extensionPoint string, invocations []prod
 	return nil
 }
 
+// errProducerNotJoined marks a producer run the executor stopped waiting for.
+// Its goroutine may still be running and may still write state for the request.
+var errProducerNotJoined = errors.New("producer run not joined")
+
 // producerTimeout returns the producer's declared timeout when it implements
 // TimeoutAwareProducer with a positive value, otherwise dataProducerTimeout.
 func producerTimeout(p fwkrh.DataProducer) time.Duration {
@@ -138,9 +142,9 @@ func dataProducerPluginsWithTimeout(ctx context.Context, extensionPoint string, 
 			request.Body = detachRequestBody(bodySnapshot, tokenizedSnapshot)
 		}
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-			return fmt.Errorf("DataProducer execution timed out: %w", ctx.Err())
+			return fmt.Errorf("%w: DataProducer execution timed out: %w", errProducerNotJoined, ctx.Err())
 		}
-		return ctx.Err()
+		return fmt.Errorf("%w: %w", errProducerNotJoined, ctx.Err())
 	}
 }
 

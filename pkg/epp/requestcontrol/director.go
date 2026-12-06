@@ -430,10 +430,14 @@ func (d *Director) HandleRequest(ctx context.Context, reqCtx *handlers.RequestCo
 		// A producer whose RequestHandling run fails leaves its keys missing for the
 		// Scheduling phase too, so producers requiring them are skipped there.
 		missingKeys := map[string]struct{}{}
+		// A producer run the executor did not join may still write this attempt's state,
+		// so an attempt with one is not retried.
+		producerNotJoined := false
 		if err := d.runDataProducers(ctx, fwkrh.RequestHandlingDataProducerExtensionPoint, d.requestControlPlugins.requestHandlingDataProducers,
 			reqCtx.SchedulingRequest, snapshotOfCandidatePods, missingKeys); err != nil {
 			// Don't fail the request if DataProducer plugins fail.
 			logger.Error(err, "failed to prepare request handling data")
+			producerNotJoined = errors.Is(err, errProducerNotJoined)
 		}
 		snapshotOfCandidatePods = d.runScreeners(ctx, reqCtx.SchedulingRequest, snapshotOfCandidatePods)
 		if len(snapshotOfCandidatePods) == 0 {
@@ -448,6 +452,7 @@ func (d *Director) HandleRequest(ctx context.Context, reqCtx *handlers.RequestCo
 			reqCtx.SchedulingRequest, snapshotOfCandidatePods, missingKeys); err != nil {
 			// Don't fail the request if DataProducer plugins fail.
 			logger.Error(err, "failed to prepare per request data")
+			producerNotJoined = producerNotJoined || errors.Is(err, errProducerNotJoined)
 		}
 
 		// A producer timeout can detach the scheduling headers and body. Keep
@@ -478,7 +483,7 @@ func (d *Director) HandleRequest(ctx context.Context, reqCtx *handlers.RequestCo
 		if err == nil {
 			break
 		}
-		if attempt < maxSchedulingRequeues && reqCtx.FlowControlAdmitted && errcommon.IsSaturated(err) {
+		if attempt < maxSchedulingRequeues && reqCtx.FlowControlAdmitted && errcommon.IsSaturated(err) && !producerNotJoined {
 			// Release before the next admission: the reservation is keyed by request ID, so a request that
 			// kept it would count itself as a pending dispatch while it waits and take no new one when
 			// flow control dispatches it again.

@@ -661,3 +661,44 @@ func TestHandleRequestRequeueResetsPluginsInEveryList(t *testing.T) {
 		})
 	}
 }
+
+// stuckProducer runs past its timeout until release is closed.
+type stuckProducer struct {
+	release chan struct{}
+}
+
+func (p *stuckProducer) TypedName() fwkplugin.TypedName {
+	return fwkplugin.TypedName{Type: "stuck-producer", Name: "stuck-producer"}
+}
+func (p *stuckProducer) Produces() map[fwkplugin.DataKey]any { return map[fwkplugin.DataKey]any{} }
+func (p *stuckProducer) ProduceTimeout() time.Duration       { return time.Millisecond }
+func (p *stuckProducer) Produce(context.Context, *fwksched.InferenceRequest, []fwksched.Endpoint) error {
+	<-p.release
+	return nil
+}
+
+// TestHandleRequestNoRequeueWhileProducerRuns checks that an attempt whose
+// producer run timed out and may still write state is not retried.
+func TestHandleRequestNoRequeueWhileProducerRuns(t *testing.T) {
+	for _, phase := range []string{"request_handling", "scheduling"} {
+		t.Run(phase, func(t *testing.T) {
+			scheduler := &scriptedScheduler{errs: []error{errSaturated}, result: requeueSchedulingResult()}
+			dir, ctx, flowController := newRequeueDirector(t, scheduler)
+			producer := &stuckProducer{release: make(chan struct{})}
+			t.Cleanup(func() { close(producer.release) })
+			cfg := NewConfig().WithAdmissionPlugins(newMockAdmissionPlugin("admit", nil))
+			if phase == "request_handling" {
+				cfg = cfg.WithRequestHandlingDataProducers(producer)
+			} else {
+				cfg = cfg.WithDataProducerPlugins(producer)
+			}
+			dir.requestControlPlugins = *cfg
+
+			_, err := handleRequeueRequest(ctx, t, dir, "stuck-"+phase)
+
+			require.True(t, errcommon.IsSaturated(err), "error is not the saturation rejection: %v", err)
+			require.Equal(t, 1, scheduler.calls)
+			require.Equal(t, []string{requeueEventEnqueue, requeueEventRelease}, flowController.events)
+		})
+	}
+}
