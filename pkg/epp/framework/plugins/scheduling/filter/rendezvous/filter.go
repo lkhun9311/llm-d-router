@@ -452,7 +452,7 @@ func (f *Filter) roomOf(ctx context.Context, request *scheduling.InferenceReques
 // AttemptAbandoned drops the spill an abandoned scheduling attempt recorded.
 // A later attempt that does not spill would otherwise let PreRequest record its pick as a spill.
 func (f *Filter) AttemptAbandoned(_ context.Context, request *scheduling.InferenceRequest) {
-	if f.pending == nil || request == nil || request.RequestID == "" {
+	if f.pending == nil || request == nil {
 		return
 	}
 	f.pending.DeleteKey(request.RequestID, spillStateKey)

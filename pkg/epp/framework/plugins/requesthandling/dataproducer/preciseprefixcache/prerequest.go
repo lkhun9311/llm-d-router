@@ -401,7 +401,7 @@ func responseStatusFailed(headers map[string]string) bool {
 // AttemptAbandoned drops the prefix match state Produce wrote for an abandoned attempt.
 // PreRequest would otherwise read it when the next attempt's Produce does not run.
 func (p *Producer) AttemptAbandoned(_ context.Context, request *scheduling.InferenceRequest) {
-	if request == nil || request.RequestID == "" {
+	if request == nil {
 		return
 	}
 	p.pluginState.DeleteKey(request.RequestID, bestAvailableStateKey)

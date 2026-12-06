@@ -168,7 +168,7 @@ func TestHandleRequestRequeueRecordsSecondPassAdmission(t *testing.T) {
 	}{
 		{name: "rejected", second: requeuePass{outcome: fctypes.QueueOutcomeEvictedTTL, err: fmt.Errorf("%w: %w", fctypes.ErrEvicted, fctypes.ErrTTLExpired)},
 			wantDecision: "rejected", wantReason: string(errcommon.RequestDroppedReasonTTLExpired)},
-		{name: "dispatched", second: requeuePass{outcome: fctypes.QueueOutcomeDispatched, delay: 5 * time.Millisecond},
+		{name: "dispatched", second: requeuePass{outcome: fctypes.QueueOutcomeDispatched},
 			wantDecision: "admitted"},
 	}
 	for _, tc := range testCases {
@@ -180,7 +180,7 @@ func TestHandleRequestRequeueRecordsSecondPassAdmission(t *testing.T) {
 			t.Cleanup(func() { otel.SetTracerProvider(previous); _ = provider.Shutdown(context.Background()) })
 			scheduler := &scriptedScheduler{errs: []error{errSaturated}, result: requeueSchedulingResult()}
 			dir, ctx, flowController := newRequeueDirector(t, scheduler)
-			flowController.passes = []requeuePass{{outcome: fctypes.QueueOutcomeDispatched, delay: 5 * time.Millisecond}, tc.second}
+			flowController.passes = []requeuePass{{outcome: fctypes.QueueOutcomeDispatched}, tc.second}
 
 			reqCtx, _ := handleRequeueRequest(ctx, t, dir, "traced-"+tc.name)
 

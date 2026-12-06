@@ -624,24 +624,19 @@ func (a sliceAdmitter) AttemptAbandoned(context.Context, *fwksched.InferenceRequ
 // that a plugin value that is not comparable does not stop the reset.
 func TestHandleRequestRequeueResetsPluginsInEveryList(t *testing.T) {
 	testCases := []struct {
-		name   string
-		config func(*abandonCounter, sliceAdmitter) *Config
-		// sliceAdmitter is whether the case registers the sliceAdmitter.
-		sliceAdmitter bool
+		name            string
+		requestHandling bool
+		scheduling      bool
+		screener        bool
+		admitter        bool
+		preRequest      bool
 	}{
-		{name: "request_handling_producer", config: func(c *abandonCounter, a sliceAdmitter) *Config {
-			return NewConfig().WithRequestHandlingDataProducers(c)
-		}},
-		{name: "scheduling_producer", config: func(c *abandonCounter, a sliceAdmitter) *Config { return NewConfig().WithDataProducerPlugins(c) }},
-		{name: "screener", config: func(c *abandonCounter, a sliceAdmitter) *Config { return NewConfig().WithScreeners(c) }},
-		{name: "admitter", sliceAdmitter: true, config: func(c *abandonCounter, a sliceAdmitter) *Config {
-			return NewConfig().WithAdmissionPlugins(a, c)
-		}},
-		{name: "pre_request", config: func(c *abandonCounter, a sliceAdmitter) *Config { return NewConfig().WithPreRequestPlugins(c) }},
-		{name: "every_list", sliceAdmitter: true, config: func(c *abandonCounter, a sliceAdmitter) *Config {
-			return NewConfig().WithRequestHandlingDataProducers(c).WithDataProducerPlugins(c).WithScreeners(c).
-				WithAdmissionPlugins(a, c).WithPreRequestPlugins(c)
-		}},
+		{name: "request_handling_producer", requestHandling: true},
+		{name: "scheduling_producer", scheduling: true},
+		{name: "screener", screener: true},
+		{name: "admitter", admitter: true},
+		{name: "pre_request", preRequest: true},
+		{name: "every_list", requestHandling: true, scheduling: true, screener: true, admitter: true, preRequest: true},
 	}
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -649,13 +644,29 @@ func TestHandleRequestRequeueResetsPluginsInEveryList(t *testing.T) {
 			dir, ctx, _ := newRequeueDirector(t, scheduler)
 			counter := &abandonCounter{}
 			admitter := sliceAdmitter{abandoned: new(int)}
-			dir.requestControlPlugins = *tc.config(counter, admitter)
+			cfg := NewConfig()
+			if tc.requestHandling {
+				cfg = cfg.WithRequestHandlingDataProducers(counter)
+			}
+			if tc.scheduling {
+				cfg = cfg.WithDataProducerPlugins(counter)
+			}
+			if tc.screener {
+				cfg = cfg.WithScreeners(counter)
+			}
+			if tc.admitter {
+				cfg = cfg.WithAdmissionPlugins(admitter, counter)
+			}
+			if tc.preRequest {
+				cfg = cfg.WithPreRequestPlugins(counter)
+			}
+			dir.requestControlPlugins = *cfg
 
 			_, err := handleRequeueRequest(ctx, t, dir, "every-list-"+tc.name)
 
 			require.NoError(t, err)
 			require.Equal(t, 1, counter.abandoned)
-			if tc.sliceAdmitter {
+			if tc.admitter {
 				require.Equal(t, 1, *admitter.abandoned)
 			}
 		})

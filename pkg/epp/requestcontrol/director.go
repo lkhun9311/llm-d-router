@@ -493,7 +493,7 @@ func (d *Director) HandleRequest(ctx context.Context, reqCtx *handlers.RequestCo
 			}
 			d.abandonAttempt(ctx, reqCtx.SchedulingRequest, attributesBeforeAdmission)
 			metrics.IncFlowControlRequeued(string(errcommon.RequestDroppedReasonSaturated), strconv.Itoa(priority), d.poolName)
-			logger.V(logutil.DEBUG).Info("Re-queueing request: every candidate endpoint is at its saturation limit", "attempt", attempt+1)
+			logger.V(logutil.DEFAULT).Info("Re-queueing request: every candidate endpoint is at its saturation limit", "attempt", attempt+1)
 			continue
 		}
 		// Preserve typed errcommon.Error from the scheduler so its status code

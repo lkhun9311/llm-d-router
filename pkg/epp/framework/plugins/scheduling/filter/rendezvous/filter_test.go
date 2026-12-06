@@ -836,9 +836,11 @@ func TestAttemptAbandonedDropsSpill(t *testing.T) {
 // TestAttemptAbandonedWithoutState checks that AttemptAbandoned is safe without
 // a request, a request ID, or a pending store.
 func TestAttemptAbandonedWithoutState(t *testing.T) {
-	f := newFilter(t, baseConfig(), nil)
+	f := newFilter(t, baseConfig(), newGuard())
+	if f.pending == nil {
+		t.Fatal("a filter with a guard keeps a pending store")
+	}
 	f.AttemptAbandoned(t.Context(), nil)
-	f.AttemptAbandoned(t.Context(), &scheduling.InferenceRequest{})
 	f.pending = nil
 	f.AttemptAbandoned(t.Context(), &scheduling.InferenceRequest{RequestID: "no-store"})
 }

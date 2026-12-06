@@ -132,13 +132,16 @@ func TestHandleRequestRequeuedWaitsWhileSaturated(t *testing.T) {
 	dir.scheduler = scheduling.NewSchedulerWithConfig(scheduling.NewSchedulerConfig(single.NewSingleProfileHandler(),
 		map[string]fwksched.SchedulerProfile{"default": profile}))
 
+	start := time.Now()
 	_, err = handleRequeueRequest(ctx, t, dir, "race-saturated")
+	elapsed := time.Since(start)
 
 	var typedErr errcommon.Error
 	require.ErrorAs(t, err, &typedErr)
 	require.Equal(t, errcommon.ResourceExhausted, typedErr.Code)
 	require.Equal(t, string(errcommon.RequestDroppedReasonTTLExpired), typedErr.Headers[errcommon.RequestDroppedReasonHeaderKey])
 	require.Equal(t, 1, step.calls, "the request is not dispatched again while the pod is full")
+	require.GreaterOrEqual(t, elapsed, 250*time.Millisecond, "the re-queued request waits in flow control until its carried budget runs out")
 	require.Zero(t, detector.Saturation(ctx, []fwkdl.Endpoint{idle}), "no dispatch reservation is left")
 }
 

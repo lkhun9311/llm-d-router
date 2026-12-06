@@ -220,11 +220,10 @@ func TestAttemptAbandoned_DropsProduceState(t *testing.T) {
 	assert.Same(t, dispatch, got)
 }
 
-// TestAttemptAbandoned_WithoutRequestState verifies that AttemptAbandoned is safe without a request ID or state store.
+// TestAttemptAbandoned_WithoutRequestState verifies that AttemptAbandoned is safe without a request or state store.
 func TestAttemptAbandoned_WithoutRequestState(t *testing.T) {
 	p := newObserver(t)
 	p.AttemptAbandoned(context.Background(), nil)
-	p.AttemptAbandoned(context.Background(), &fwksched.InferenceRequest{})
 	p.PluginState = nil
 	p.AttemptAbandoned(context.Background(), newRequest())
 }

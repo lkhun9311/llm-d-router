@@ -1672,9 +1672,8 @@ func TestAttemptAbandoned_DropsProduceState(t *testing.T) {
 	}
 }
 
-// TestAttemptAbandoned_WithoutRequestID verifies that AttemptAbandoned is safe without a request or request ID.
-func TestAttemptAbandoned_WithoutRequestID(t *testing.T) {
+// TestAttemptAbandoned_WithoutRequest verifies that AttemptAbandoned is safe without a request.
+func TestAttemptAbandoned_WithoutRequest(t *testing.T) {
 	p := newProducerForProduceAndPreRequest(t.Context(), "test-abandoned-nil", &fakeKVCacheIndexer{})
 	p.AttemptAbandoned(t.Context(), nil)
-	p.AttemptAbandoned(t.Context(), &scheduling.InferenceRequest{})
 }

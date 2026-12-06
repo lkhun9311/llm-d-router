@@ -83,7 +83,7 @@ func (p *Observer) Consumes() fwkplugin.DataDependencies {
 // AttemptAbandoned drops the candidate load Produce pinned for an abandoned attempt.
 // PreRequest would otherwise read it when the next attempt's Produce does not run.
 func (p *Observer) AttemptAbandoned(_ context.Context, request *fwksched.InferenceRequest) {
-	if request == nil || request.RequestID == "" || p.PluginState == nil {
+	if request == nil || p.PluginState == nil {
 		return
 	}
 	p.PluginState.DeleteKey(request.RequestID, inflightStateKey)
