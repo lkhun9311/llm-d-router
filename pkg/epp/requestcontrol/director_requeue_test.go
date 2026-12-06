@@ -239,18 +239,106 @@ func TestHandleRequestRequeueCarriesEnqueueTime(t *testing.T) {
 }
 
 // TestHandleRequestRequeueSumsQueueDuration checks that the queue duration
-// reported to the client covers both passes through flow control.
-// Only the first pass waits, so a duration that keeps the last pass alone stays near zero.
+// reported to the client is the sum of both passes through flow control.
+// The passes wait different times, so a duration that keeps one pass alone stays below the sum.
 func TestHandleRequestRequeueSumsQueueDuration(t *testing.T) {
 	scheduler := &scriptedScheduler{errs: []error{errSaturated}, result: requeueSchedulingResult()}
 	dir, ctx, flowController := newRequeueDirector(t, scheduler)
-	firstPass := 200 * time.Millisecond
-	flowController.passes = []requeuePass{{outcome: fctypes.QueueOutcomeDispatched, delay: firstPass}}
+	firstPass, secondPass := 100*time.Millisecond, 150*time.Millisecond
+	flowController.passes = []requeuePass{
+		{outcome: fctypes.QueueOutcomeDispatched, delay: firstPass},
+		{outcome: fctypes.QueueOutcomeDispatched, delay: secondPass},
+	}
 
 	reqCtx, err := handleRequeueRequest(ctx, t, dir, "summed")
 
 	require.NoError(t, err)
-	require.GreaterOrEqual(t, reqCtx.FlowControlQueueDuration, firstPass)
+	require.GreaterOrEqual(t, reqCtx.FlowControlQueueDuration, firstPass+secondPass)
+}
+
+// stepAdmitter admits the first attempt and denies later ones with err.
+type stepAdmitter struct {
+	calls int
+	err   error
+}
+
+func (a *stepAdmitter) TypedName() fwkplugin.TypedName {
+	return fwkplugin.TypedName{Type: "step-admitter", Name: "step-admitter"}
+}
+
+func (a *stepAdmitter) Admit(context.Context, *fwksched.InferenceRequest, []fwksched.Endpoint) error {
+	a.calls++
+	if a.calls == 1 {
+		return nil
+	}
+	return a.err
+}
+
+// stepCandidates returns the candidates on the first lookup and none after it.
+type stepCandidates struct {
+	calls      int
+	candidates []fwkdl.Endpoint
+}
+
+func (c *stepCandidates) Locate(context.Context, map[string]any) []fwkdl.Endpoint {
+	c.calls++
+	if c.calls == 1 {
+		return c.candidates
+	}
+	return nil
+}
+
+// TestHandleRequestRequeueFailsBeforeSchedulingOnSecondAttempt checks a
+// re-queued request whose second attempt ends before scheduling.
+// It returns that step's error and releases the second dispatch reservation.
+func TestHandleRequestRequeueFailsBeforeSchedulingOnSecondAttempt(t *testing.T) {
+	denial := errcommon.Error{Code: errcommon.ResourceExhausted, Msg: "denied",
+		Headers: map[string]string{errcommon.RequestDroppedReasonHeaderKey: string(errcommon.RequestDroppedReasonOverQuota)}}
+	testCases := []struct {
+		name       string
+		candidates bool
+		screener   bool
+		admitter   bool
+		wantCode   string
+		wantReason errcommon.RequestDroppedReason
+	}{
+		{name: "no_candidates", candidates: true, wantCode: errcommon.ServiceUnavailable, wantReason: errcommon.RequestDroppedReasonNoEndpoints},
+		{name: "screened_out", screener: true, wantCode: errcommon.ServiceUnavailable, wantReason: errcommon.RequestDroppedReasonNoEndpoints},
+		{name: "admitter_denied", admitter: true, wantCode: errcommon.ResourceExhausted, wantReason: errcommon.RequestDroppedReasonOverQuota},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			scheduler := &scriptedScheduler{errs: []error{errSaturated}, result: requeueSchedulingResult()}
+			dir, ctx, flowController := newRequeueDirector(t, scheduler)
+			cfg := NewConfig().WithAdmissionPlugins(newMockAdmissionPlugin("admit", nil))
+			if tc.candidates {
+				dir.endpointCandidates = &stepCandidates{candidates: dir.endpointCandidates.Locate(ctx, nil)}
+			}
+			if tc.screener {
+				screens := 0
+				cfg = cfg.WithScreeners(&mockScreener{name: "step-screener", screen: func(endpoints []fwksched.Endpoint) []fwksched.Endpoint {
+					screens++
+					if screens == 1 {
+						return endpoints
+					}
+					return nil
+				}})
+			}
+			if tc.admitter {
+				cfg = cfg.WithAdmissionPlugins(&stepAdmitter{err: denial})
+			}
+			dir.requestControlPlugins = *cfg
+
+			_, err := handleRequeueRequest(ctx, t, dir, "before-scheduling-"+tc.name)
+
+			var typedErr errcommon.Error
+			require.ErrorAs(t, err, &typedErr)
+			require.Equal(t, tc.wantCode, typedErr.Code)
+			require.Equal(t, string(tc.wantReason), typedErr.Headers[errcommon.RequestDroppedReasonHeaderKey])
+			require.Equal(t, 1, scheduler.calls)
+			require.Equal(t, []string{requeueEventEnqueue, requeueEventRelease, requeueEventEnqueue, requeueEventRelease}, flowController.events)
+		})
+	}
 }
 
 // TestHandleRequestRequeueRejectedOnSecondPass checks a request that flow

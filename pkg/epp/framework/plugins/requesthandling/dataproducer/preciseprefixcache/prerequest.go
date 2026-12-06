@@ -398,9 +398,6 @@ func responseStatusFailed(headers map[string]string) bool {
 	return err == nil && code >= 400
 }
 
-// RequestAbandoned releases the per-request state when the request is abandoned
-// before reaching PreRequest, and releases any active speculative hints if
-// speculativeLifecycleRelease is enabled.
 // AttemptAbandoned drops the prefix match state Produce wrote for an abandoned attempt.
 // PreRequest would otherwise read it when the next attempt's Produce does not run.
 func (p *Producer) AttemptAbandoned(_ context.Context, request *scheduling.InferenceRequest) {
@@ -411,6 +408,9 @@ func (p *Producer) AttemptAbandoned(_ context.Context, request *scheduling.Infer
 	p.pluginState.DeleteKey(request.RequestID, blockKeysStateKey)
 }
 
+// RequestAbandoned releases the per-request state when the request is abandoned
+// before reaching PreRequest, and releases any active speculative hints if
+// speculativeLifecycleRelease is enabled.
 func (p *Producer) RequestAbandoned(_ context.Context, request *scheduling.InferenceRequest) {
 	if request == nil || request.RequestID == "" {
 		return
