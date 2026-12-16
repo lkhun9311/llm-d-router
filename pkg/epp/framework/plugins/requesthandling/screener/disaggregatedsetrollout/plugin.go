@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/labels"
@@ -36,6 +37,7 @@ import (
 	fwksched "github.com/llm-d/llm-d-router/pkg/epp/framework/interface/scheduling"
 	attrprefix "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/attribute/prefix"
 	sourcenotifications "github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/datalayer/source/notifications"
+	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/requesthandling/screener/disaggregatedsetrollout/stickytable"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/util/rendezvous"
 	"github.com/llm-d/llm-d-router/pkg/epp/framework/plugins/scheduling/util/sessionaffinity"
 	podutil "github.com/llm-d/llm-d-router/pkg/epp/util/pod"
@@ -69,6 +71,15 @@ type Screener struct {
 	prefixCache        *RevisionPrefixCache
 	prefixMatchDataKey fwkplugin.DataKey
 	selections         *selectionFractions
+
+	// sticky is set only when affinity.sticky is configured.
+	sticky *stickytable.Table
+	// stickyOnce runs startSticky once.
+	stickyOnce sync.Once
+	// stickySyncer is the syncer startSticky read from the handle.
+	stickySyncer fwkdl.CrossReplicaSyncer
+	// stickyStartedAt is when startSticky ran.
+	stickyStartedAt time.Time
 
 	mu           sync.RWMutex
 	pods         map[types.NamespacedName]podInfo
@@ -171,6 +182,7 @@ func newScreener(name string, config Config, scope labels.Selector, handle fwkpl
 		handle:                   handle,
 		localRevisionDecisions:   fwkplugin.NewPluginState(handle.Context()),
 		pods:                     make(map[types.NamespacedName]podInfo),
+		sticky:                   newStickyTable(name, config),
 	}
 	if config.RevisionGating.affinityMode() == AffinityModePrefix && config.RevisionGating.Affinity.PrefixCache != nil {
 		screener.prefixCache = config.RevisionGating.Affinity.PrefixCache

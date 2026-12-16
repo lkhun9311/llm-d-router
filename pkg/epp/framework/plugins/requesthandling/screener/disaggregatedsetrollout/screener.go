@@ -96,7 +96,7 @@ func (c *Screener) Screen(ctx context.Context, request *fwksched.InferenceReques
 	}
 	if chosenRevision == "" {
 		var drawn, overflowed string
-		drawn, overflowed, source = c.chooseRevision(ctx, request, endpoints, shares)
+		drawn, overflowed, source = c.chooseRevision(ctx, request, endpoints, shares, distribution.shares)
 		chosenRevision = overflowed
 		decided := false
 		if decisionID := revisionDecisionID(request); distribution.needsCoordination && decisionID != "" && chosenRevision != "" {
@@ -169,12 +169,19 @@ func (c *Screener) recordSelection(ctx context.Context, request *fwksched.Infere
 // the source of the draw. A session identifier or conversation prefix keys the
 // draw first; otherwise the prefix cache step may pick a revision before the
 // weighted random draw.
+// poolShares are the pool-wide shares of the snapshot that shares came from.
 func (c *Screener) chooseRevision(
 	ctx context.Context,
 	request *fwksched.InferenceRequest,
 	endpoints []fwksched.Endpoint,
 	shares map[string]float64,
+	poolShares map[string]float64,
 ) (string, string, selectionSource) {
+	if c.sticky != nil && len(shares) > 0 {
+		if key, source := c.affinityKey(ctx, request); source != sourceRandom {
+			return c.chooseStickyRevision(ctx, request, endpoints, shares, poolShares, key, source)
+		}
+	}
 	if len(shares) <= 1 {
 		for revision := range shares {
 			return revision, revision, sourceSingle
