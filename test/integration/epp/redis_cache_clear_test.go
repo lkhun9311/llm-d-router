@@ -20,9 +20,11 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -75,7 +77,6 @@ func TestRedisClear_SharedRolloutCoordination(t *testing.T) {
 
 	port, err := fwknet.GetFreePort()
 	require.NoError(t, err)
-	endpoint := fmt.Sprintf("tcp://127.0.0.1:%d", port)
 	rolloutName := "redis-clear-" + uuid.NewString()
 	configText := fmt.Sprintf(`
 apiVersion: llm-d.ai/v1
@@ -96,8 +97,8 @@ plugins:
         redisConfig:
           address: redis://%s/0
     kvEventsConfig:
-      discoverPods: false
-      zmqEndpoint: %s
+      podDiscoveryConfig:
+        socketPort: %d
 - type: redis-syncer
   name: shared-redis
   parameters:
@@ -134,7 +135,26 @@ schedulingProfiles:
   - pluginRef: decode-filter
   - pluginRef: prefix-cache-scorer
   - pluginRef: max-score-picker
-`, modelMyModelTarget, renderer.URL, server.Addr(), endpoint, server.Addr(), rolloutName, eppharness.TestPoolName, bylabel.RoleLabel)
+`, modelMyModelTarget, renderer.URL, server.Addr(), port, server.Addr(), rolloutName, eppharness.TestPoolName, bylabel.RoleLabel)
+
+	// The EPP subscribes to each pod at its own address and the shared socket
+	// port, so every publisher binds the loopback address of its pod.
+	target := kvblock.PodEntry{PodIdentifier: "127.0.0.1:8000", DeviceTier: "gpu"}
+	keeper := kvblock.PodEntry{PodIdentifier: "127.0.0.2:8000", DeviceTier: "gpu"}
+	type publisher struct {
+		socket zmq4.Socket
+		seq    uint64
+	}
+	publishers := make(map[string]*publisher)
+	for _, id := range []string{target.PodIdentifier, keeper.PodIdentifier} {
+		host, _, err := net.SplitHostPort(id)
+		require.NoError(t, err)
+		pub := zmq4.NewPub(ctx)
+		t.Cleanup(func() { _ = pub.Close() })
+		require.NoError(t, pub.Listen("tcp://"+net.JoinHostPort(host, strconv.Itoa(port))))
+		publishers[id] = &publisher{socket: pub}
+	}
+
 	h := eppharness.NewTestHarness(ctx, t, eppharness.WithStandardMode(), eppharness.WithConfigText(configText)).WithBaseResources()
 	h.WithPods([]eppharness.PodState{eppharness.P(0, 0, 0.1), eppharness.P(1, 0, 0.1), eppharness.P(2, 0, 0.1), eppharness.P(3, 0, 0.1)})
 
@@ -153,6 +173,9 @@ schedulingProfiles:
 			pod.Labels[disaggregatedsetrollout.DefaultRevisionLabel] = "v2"
 		}
 		require.NoError(t, eppharness.K8sClient().Update(ctx, pod))
+		pod.Status.PodIP = fmt.Sprintf("127.0.0.%d", i+1)
+		pod.Status.PodIPs = []corev1.PodIP{{IP: pod.Status.PodIP}}
+		require.NoError(t, eppharness.K8sClient().Status().Update(ctx, pod))
 	}
 	h.WaitForSync(4, modelMyModel)
 	require.Eventually(t, func() bool {
@@ -189,21 +212,16 @@ schedulingProfiles:
 		return false
 	}, 10*time.Second, 50*time.Millisecond, "both revisions must reach the rollout screener")
 
-	pub := zmq4.NewPub(ctx)
-	require.NoError(t, pub.Dial(endpoint))
-	t.Cleanup(func() { _ = pub.Close() })
-	var seq uint64
 	publish := func(pod string, event []any) {
 		t.Helper()
 		payload, err := msgpack.Marshal([]any{1234567890.0, []any{event}, nil})
 		require.NoError(t, err)
-		seq++
+		pub := publishers[pod]
+		pub.seq++
 		topic := []byte(fmt.Sprintf("kv@%s@%s", pod, modelMyModelTarget))
-		require.NoError(t, pub.Send(zmq4.NewMsgFrom(topic, binary.BigEndian.AppendUint64(nil, seq), payload)))
+		require.NoError(t, pub.socket.Send(zmq4.NewMsgFrom(topic, binary.BigEndian.AppendUint64(nil, pub.seq), payload)))
 	}
 
-	target := kvblock.PodEntry{PodIdentifier: "192.168.1.1:8000", DeviceTier: "gpu"}
-	keeper := kvblock.PodEntry{PodIdentifier: "192.168.1.2:8000", DeviceTier: "gpu"}
 	targetField, err := json.Marshal(target)
 	require.NoError(t, err)
 	keeperField, err := json.Marshal(keeper)
